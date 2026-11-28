@@ -1,6 +1,6 @@
 [package]
 name = "gray-subagents"
-version = "0.5.12"
+version = "0.5.13"
 edition = "2024"
 license = "MIT"
 description = "Subagent plugin for Gray"
