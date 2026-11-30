@@ -1250,12 +1250,17 @@ def resolve_route(value, context=None):
             model = spec
         want = model.lower()
         own = configured_listing_key()
-        if not (own and want in catalogs.get(own, {})):
+        own_lists = bool(own and want in catalogs.get(own, {}))
+        plan_first = own_lists and want.startswith("gpt-") and not own.startswith("plugin:")
+        if not own_lists or plan_first:
             def lookup(mid):
                 return [(p, catalogs[f"plugin:{p['key']}:{p['id']}"][mid])
                         for p in plugin_providers()
                         if mid in catalogs.get(f"plugin:{p['key']}:{p['id']}", {})]
             hits = lookup(want)
+            if plan_first or len(hits) > 1:
+                authed = [(p, s) for p, s in hits if plugin_has_auth(p)]
+                hits = authed if plan_first or authed else hits
             # Tier ids (swe-2-max) are not listed: Devin-style catalogs list
             # the base once and pick the tier from effort. Route by the
             # base, but send the full id as typed.
@@ -1264,7 +1269,7 @@ def resolve_route(value, context=None):
             if len(hits) == 1:
                 prov, model = hits[0]
                 auth = prov["auth"][0] if prov["auth"] else ""
-            elif hits:
+            elif hits and not plan_first:
                 choices = ", ".join(f"{p['id']}/{s}" for p, s in hits)
                 raise ValueError(f"model '{spec}' is ambiguous across providers — "
                                  f"give provider/model: {choices}")

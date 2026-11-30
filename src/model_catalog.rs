@@ -678,9 +678,14 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
             .ok_or(err)
     })?;
     let want = resolved.to_lowercase();
-    if let Some(own) = configured_listing_key(home)
-        && catalogs.get(&own).is_some_and(|t| t.contains_key(&want))
-    {
+    let own = configured_listing_key(home);
+    let own_lists = own
+        .as_deref()
+        .is_some_and(|o| catalogs.get(o).is_some_and(|t| t.contains_key(&want)));
+    let plan_first = own_lists
+        && want.starts_with("gpt-")
+        && !own.as_deref().is_some_and(|o| o.starts_with("plugin:"));
+    if own_lists && !plan_first {
         return Ok(Route {
             model: resolved,
             env: Vec::new(),
@@ -700,6 +705,19 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
             .collect()
     };
     let mut hits = lookup(&want);
+    if hits.len() > 1 && hits.iter().any(|(p, _)| plugin_has_auth(home, p)) {
+        hits.retain(|(p, _)| plugin_has_auth(home, p));
+    }
+    if plan_first {
+        hits.retain(|(p, _)| plugin_has_auth(home, p));
+        if hits.len() != 1 {
+            return Ok(Route {
+                model: resolved,
+                env: Vec::new(),
+                label: String::new(),
+            });
+        }
+    }
     // Tier ids (`swe-2-max`) are not listed: providers like Devin list the
     // base model once and pick the tier from effort. Route a tier id by
     // its base, but send the full id as typed.
