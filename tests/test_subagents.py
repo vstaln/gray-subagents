@@ -369,7 +369,7 @@ class SidecarCase(unittest.TestCase):
         # An explicit per-run model still beats the default.
         payload = self.run_payload("claude-haiku-5-5", env_extra=env)
         self.assertEqual(payload["model"], "claude-haiku-5-5")
-        self.assertIsNone(payload["provider"])
+        self.assertFalse(payload["provider"])
 
     def test_routed_run_clears_inherited_base_url(self):
         self.write_provider_home()
@@ -380,6 +380,34 @@ class SidecarCase(unittest.TestCase):
         payload = self.run_payload("claude-haiku-5-5",
                                    env_extra={"GRAY_BASE_URL": "https://stale.example/"})
         self.assertEqual(payload["base_url"], "https://stale.example/")
+
+    def test_unauthenticated_plugin_does_not_hijack_gateway_model_id(self):
+        self.write_provider_home()
+        (self.home / "plugins" / "other-sub-manifest.json").write_text(json.dumps({
+            "providers": [{"id": "deepseek", "name": "DeepSeek",
+                           "auth_methods": [{"id": "deepseek-api-key", "kind": "api_key"}]}]}))
+        (self.home / "auth.json").write_text(json.dumps({
+            "commandcode": "k",
+            "plugin:claude:claude-subscription:claude-login": "c"}))
+        (self.home / "config.json").write_text(json.dumps({
+            "base_url": "https://api.commandcode.ai/provider/v1"}))
+        (self.home / "provider_models.json").write_text(json.dumps({
+            "https://api.commandcode.ai/provider/v1": {"rows": ["deepseek/deepseek-v4.1-flash"]},
+            "plugin:other-sub:deepseek": {"rows": ["deepseek-chat"]},
+            "plugin:claude:claude-subscription": {"rows": ["claude-haiku-5-5"]}}))
+        payload = self.run_payload("deepseek/deepseek-v4.1-flash")
+        self.assertEqual(payload["model"], "deepseek/deepseek-v4.1-flash")
+        self.assertIsNone(payload["provider"])
+        payload = self.run_payload("deepseek/new-model")
+        self.assertEqual(payload["model"], "deepseek/new-model")
+        self.assertIsNone(payload["provider"])
+        payload = self.run_payload("claude/claude-haiku-5-5")
+        self.assertEqual(payload["model"], "claude-haiku-5-5")
+        self.assertEqual(payload["provider"], "claude:claude-subscription")
+        payload = self.run_payload("commandcode/deepseek/deepseek-v4.1-flash")
+        self.assertEqual(payload["model"], "deepseek/deepseek-v4.1-flash")
+        self.assertFalse(payload["provider"])
+        self.assertEqual(payload["provider_arg"], "commandcode")
 
     # -- context ceiling (GRAY_COMPACT_AT) ---------------------------------
 
@@ -725,16 +753,16 @@ class SidecarCase(unittest.TestCase):
         st = self.wait_status(rid, "failed")
         self.assertIn("budget", st["error"])
 
-    def test_stalled_after_two_phases_without_tool_calls(self):
-        # The steered supervisor inherits the steering sidecar's env — the
-        # FAKE_MODE must ride on it so the revived phase stays tool-less.
+    def test_quiet_ok_phases_do_not_false_stall(self):
+        # Text-only / Q&A phases that succeed with zero tool calls must not
+        # trip the stall guard when steered for follow-up turns.
         sc = Sidecar(dict(self.env, FAKE_MODE="quiet"))
         self.addCleanup(sc.close)
         rid = sc.call("subagent", {"task": "do work"})["run_id"]
         self.wait_status(rid, "completed")
         sc.call("subagents_steer", {"run_id": rid, "message": "continue"})
-        st = self.wait_status(rid, "stalled")
-        self.assertIn("stalled", st["error"])
+        st = self.wait_status(rid, "completed")
+        self.assertEqual(st["phases"], 2)
 
     def test_same_error_three_times_marks_stalled(self):
         sc = Sidecar(dict(self.env, FAKE_MODE="sessfail"))

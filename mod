@@ -87,7 +87,7 @@ TOOLS = [
             "properties": {
                 "task": {"type": "string", "description": "Complete, self-contained instructions for one subagent."},
                 "name": {"type": "string", "description": "Display name for this run (e.g. 'auth-survey'); shown in the Agents view and usable with status/stop/steer. Auto-generated when omitted."},
-                "model": {"type": "string", "description": "Model override for this run (e.g. provider/model-id). Overrides the default settings."},
+                "model": {"type": "string", "description": "Model override; omit to inherit the session's model. Leading 'provider/' routes to a connected provider (gateway ids keep their gateway prefix, e.g. commandcode/deepseek/deepseek-v4.1-flash)."},
                 "context": {"type": "string", "description": "Context ceiling for this run, passed as GRAY_COMPACT_AT: '90k', '300k', '1m', '90000', or 'auto'. Overrides the settings; above 200k a Claude model auto-uses its [1m] route. Haiku bills 5x past 100k."},
                 "effort": {"type": "string", "enum": sorted(EFFORTS), "description": "Thinking effort level for this run."},
                 "timeout": {"type": "number", "description": "Per-phase cap in seconds (>0, <=86400). Omit for no time limit; GRAY_SUBAGENTS_TIMEOUT_SECS sets a default cap."},
@@ -1156,16 +1156,20 @@ def configured_listing_key():
     """The provider_models.json source key for the caller's own provider: the
     session's exported GRAY_PROVIDER_ID ('plugin:<lock>:<id>') when present —
     the saved config is last-writer-wins across sessions — else
-    config.provider_id in the same shape, else base_url."""
+    config.provider_id in the same shape, else GRAY_BASE_URL, else base_url."""
     env_pid = os.environ.get("GRAY_PROVIDER_ID", "").strip()
     if ":" in env_pid:
         return "plugin:" + env_pid
     config = read_json_file(home() / "config.json")
+    if isinstance(config, dict):
+        pid = config.get("provider_id")
+        if isinstance(pid, str) and ":" in pid:
+            return "plugin:" + pid
+    env_base = os.environ.get("GRAY_BASE_URL", "").strip()
+    if env_base:
+        return env_base.rstrip("/")
     if not isinstance(config, dict):
         return None
-    pid = config.get("provider_id")
-    if isinstance(pid, str) and ":" in pid:
-        return "plugin:" + pid
     base = config.get("base_url")
     return base.rstrip("/") if isinstance(base, str) and base.strip() else None
 
@@ -1174,7 +1178,8 @@ def provider_env_for(prov, auth):
     """The env a child needs to run a different provider than the parent's:
     '<lock>:<id>' plus 'plugin:<lock>:<id>:<auth-method>'."""
     return {"GRAY_PROVIDER_ID": f"{prov['key']}:{prov['id']}",
-            "GRAY_AUTH_REF": f"plugin:{prov['key']}:{prov['id']}:{auth}"}
+            "GRAY_AUTH_REF": f"plugin:{prov['key']}:{prov['id']}:{auth}",
+            "GRAY_CREDENTIAL_SOURCE": "plugin"}
 
 
 TIER_SUFFIXES = ("-none", "-minimal", "-low", "-medium", "-high", "-xhigh",
@@ -1225,6 +1230,18 @@ def resolve_route(value, context=None):
         head, _, tail = spec.partition("/")
         builtin = keyed_builtin_provider(head) if ":" not in head else None
         hit = find_provider(head, tail) if builtin is None else None
+        if hit is not None and ":" not in head:
+            prov_hit, _ = hit
+            catalogs = provider_catalog_ids()
+            own = configured_listing_key()
+            prov_table = catalogs.get(f"plugin:{prov_hit['key']}:{prov_hit['id']}", {})
+            tail_low = tail.strip().lower()
+            tail_in_prov = tail_low in prov_table or (tier_base(tail_low) or "") in prov_table
+            in_own_not_plugin = bool(
+                own and spec.lower() in catalogs.get(own, {}) and not tail_in_prov
+            )
+            if not plugin_has_auth(prov_hit) or in_own_not_plugin:
+                hit = None
         if builtin is not None:
             model = tail.strip()
             if not model:
@@ -1240,13 +1257,27 @@ def resolve_route(value, context=None):
             auth = auth or (prov["auth"][0] if prov["auth"] else "")
         else:
             model = resolve_model(spec)
+            catalogs = provider_catalog_ids()
+            want = model.lower()
+            own = configured_listing_key()
+            if not (own and want in catalogs.get(own, {})):
+                hits = [(p, catalogs[f"plugin:{p['key']}:{p['id']}"][want])
+                        for p in plugin_providers()
+                        if plugin_has_auth(p)
+                        and want in catalogs.get(f"plugin:{p['key']}:{p['id']}", {})]
+                if len(hits) == 1:
+                    prov, model = hits[0]
+                    auth = prov["auth"][0] if prov["auth"] else ""
+                elif hits:
+                    choices = ", ".join(f"{p['id']}/{s}" for p, s in hits)
+                    raise ValueError(f"model '{spec}' is ambiguous across providers — "
+                                     f"give provider/model: {choices}")
     else:
         catalogs = provider_catalog_ids()
         base = tier_base(spec.lower())
         try:
             model = resolve_model(spec)
         except ValueError:
-            # An unlisted tier id whose base some provider lists is real.
             if not (base and any(base in t for t in catalogs.values())):
                 raise
             model = spec
@@ -1254,13 +1285,12 @@ def resolve_route(value, context=None):
         own = configured_listing_key()
         if not (own and want in catalogs.get(own, {})):
             def lookup(mid):
-                return [(p, catalogs[f"plugin:{p['key']}:{p['id']}"][mid])
-                        for p in plugin_providers()
-                        if mid in catalogs.get(f"plugin:{p['key']}:{p['id']}", {})]
+                all_hits = [(p, catalogs[f"plugin:{p['key']}:{p['id']}"][mid])
+                            for p in plugin_providers()
+                            if mid in catalogs.get(f"plugin:{p['key']}:{p['id']}", {})]
+                authed = [h for h in all_hits if plugin_has_auth(h[0])]
+                return authed or all_hits
             hits = lookup(want)
-            # Tier ids (swe-2-max) are not listed: Devin-style catalogs list
-            # the base once and pick the tier from effort. Route by the
-            # base, but send the full id as typed.
             if not hits and base and not (own and base in catalogs.get(own, {})):
                 hits = [(p, model) for p, _ in lookup(base)]
             if len(hits) == 1:
@@ -1637,8 +1667,13 @@ def branch_collectible(repo, branch):
 
 
 def gc_branch(repo, branch):
-    if branch and branch_collectible(repo, branch):
-        _git_ok(["branch", "-D", branch], repo)
+    if not branch:
+        return True
+    if not branch_collectible(repo, branch):
+        return False
+    _git_ok(["branch", "-D", branch], repo)
+    tip = _git_ok(["rev-parse", "--verify", "--quiet", branch], repo, 15)
+    return tip is None or tip.returncode != 0
 
 
 def drop_worktree(cwd, path, branch):
@@ -1683,10 +1718,8 @@ def cleanup_worktree(job):
     elif wt:
         job["worktree"] = ""  # dir deleted by hand — stop pointing at it
     if not job.get("worktree") and branch:
-        # Collect a reachable ref whenever the tree is gone — including on a
-        # later sweep, after its commits merged into the default branch.
-        gc_branch(repo, branch)
-        job["branch"] = ""
+        if gc_branch(repo, branch):
+            job["branch"] = ""
     return note
 
 
@@ -2335,27 +2368,62 @@ def run_phase(rid, prompt, resume_sid, job):
     marker — the stall guard's progress evidence — and writes counts calls
     that plausibly changed files (the empty-completion marker's evidence)."""
     binary, timeout = job["binary"], job["timeout"]
+    if not binary or not Path(binary).is_file():
+        resolved_bin = shutil.which(os.environ.get("GRAY_SUBAGENTS_BIN") or "gray")
+        if resolved_bin:
+            binary = resolved_bin
+            with registry():
+                cur = read_job(rid)
+                cur["binary"] = binary
+                write_job(cur)
     cwd = job.get("worktree") or ""
     if not cwd or not Path(cwd).is_dir():
         if job.get("isolation") == "worktree":
-            return ("failed", f"isolation: worktree — {job.get('worktree') or 'no worktree'}"
-                    f" is gone; not running in {job['cwd']}", "", 0, 0)
-        cwd = job["cwd"]
+            repo = job["cwd"]
+            wt_dir = root() / "worktrees"
+            wt_dir.mkdir(parents=True, exist_ok=True)
+            path = wt_dir / rid
+            branch = job.get("branch") or f"sub/{job.get('name') or f'run-{rid[:6]}'}-{rid[:6]}"
+            tip = _git_ok(["rev-parse", "--verify", "--quiet", branch], repo, 15)
+            if tip is not None and tip.returncode == 0:
+                proc = _git_ok(["worktree", "add", str(path), branch], repo, 30)
+            else:
+                proc = _git_ok(["worktree", "add", str(path), "-b", branch], repo, 30)
+            if proc is None or proc.returncode != 0 or not path.is_dir():
+                reason = " ".join((((proc.stderr or proc.stdout) if proc else "") or "").split())[:200]
+                return ("failed", f"isolation: worktree — could not recreate worktree in {repo}: {reason or 'git worktree add failed'}", "", 0, 0)
+            cwd = str(path)
+            with registry():
+                cur = read_job(rid)
+                cur["worktree"] = cwd
+                cur["branch"] = branch
+                cur["worktree_note"] = ""
+                write_job(cur)
+        else:
+            cwd = job["cwd"]
     env = dict(os.environ, GRAY_SUBAGENTS_ACTIVE="1", GRAY_SESSION_ORIGIN="subagent",
                GRAY_SUBAGENTS_DEPTH=str(job.get("depth") or 1),
                GRAY_NO_RESUME="1", GRAY_STDIN_STEER="1",
                NO_COLOR="1", TERM="dumb", GRAY_SHOW_REASONING="0")
-    # gray-narrow resolved grant (subset of ours), run correlation —
-    # overrides the inherited GRAY_NARROW_* values for this child only.
     env.update(job.get("narrow_env") or {})
-    # Cross-provider routing carries its own identity env; a GRAY_BASE_URL left
-    # over from the parent must not override the plugin's declared transport.
-    if job.get("provider_env"):
-        env.pop("GRAY_BASE_URL", None)
-        env.update(job["provider_env"])
     if job.get("provider_arg"):
-        for k in ("GRAY_BASE_URL", "GRAY_PROVIDER_ID", "GRAY_AUTH_REF", "GRAY_API_KEY"):
-            env.pop(k, None)
+        env.pop("GRAY_BASE_URL", None)
+        env.pop("GRAY_API_KEY", None)
+        env["GRAY_PROVIDER_ID"] = ""
+        env["GRAY_AUTH_REF"] = ""
+        env["GRAY_CREDENTIAL_SOURCE"] = ""
+    elif job.get("provider_env"):
+        pe = job["provider_env"]
+        if pe.get("GRAY_PROVIDER_ID"):
+            env.pop("GRAY_BASE_URL", None)
+            env.pop("GRAY_API_KEY", None)
+            env.update(pe)
+            env["GRAY_CREDENTIAL_SOURCE"] = "plugin"
+        else:
+            env.update(pe)
+            env["GRAY_PROVIDER_ID"] = ""
+            env["GRAY_AUTH_REF"] = ""
+            env["GRAY_CREDENTIAL_SOURCE"] = ""
     # Per-delegation overrides beat inherited env (run --model / settings / parent).
     if job.get("model"):
         env["GRAY_MODEL"] = job["model"]
@@ -2595,16 +2663,25 @@ def stall_guard(phases):
     tool evidence is progress-unknown — neither a strike nor a reset.
     Returns (code, message) or ("", "")."""
     streak = 0
+    last_err = ""
     for p in phases:
-        if p.get("status") == "stopped":
+        if p.get("status") in ("ok", "stopped"):
             streak = 0
+            last_err = ""
             continue
         tools = p.get("tools")
         if tools is None:
             continue
-        streak = streak + 1 if not tools else 0
+        if not tools:
+            streak += 1
+            if p.get("error"):
+                last_err = p["error"]
+        else:
+            streak = 0
+            last_err = ""
     if streak >= 2:
-        return "no_progress", "no successful tool calls in 2 consecutive phases"
+        suffix = f": {last_err[:200]}" if last_err else ""
+        return "no_progress", f"no successful tool calls in 2 consecutive failed phases{suffix}"
     errs = [p.get("error") or "" for p in phases]
     if len(errs) >= 3 and errs[-1] and errs[-1] == errs[-2] == errs[-3]:
         return "repeated_error", f"the same error on 3 consecutive phases: {errs[-1][:200]}"

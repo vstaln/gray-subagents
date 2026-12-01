@@ -590,7 +590,10 @@ pub(crate) fn provider_identity_env(provider_id: &str, home: &Path) -> Vec<(Stri
             let auth = auth.unwrap_or_else(|| prov.auth.first().cloned().unwrap_or_default());
             provider_env(prov, &auth)
         }
-        _ => vec![("GRAY_PROVIDER_ID".to_string(), provider_id.to_string())],
+        _ => vec![
+            ("GRAY_PROVIDER_ID".to_string(), provider_id.to_string()),
+            ("GRAY_CREDENTIAL_SOURCE".to_string(), "plugin".to_string()),
+        ],
     }
 }
 
@@ -614,6 +617,7 @@ fn provider_env(prov: &PluginProvider, auth: &str) -> Vec<(String, String)> {
             "GRAY_AUTH_REF".to_string(),
             format!("plugin:{}:{}:{}", prov.key, prov.id, auth),
         ),
+        ("GRAY_CREDENTIAL_SOURCE".to_string(), "plugin".to_string()),
     ]
 }
 
@@ -650,20 +654,77 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
         let provs = plugin_providers(home);
         if let Some((i, auth)) = find_provider(&provs, head, home, Some(tail))? {
             let prov = &provs[i];
-            let tail = tail.trim();
-            ensure!(
-                !tail.is_empty(),
-                "model spec '{spec}' names provider '{head}' but no model id"
-            );
-            let auth = auth.unwrap_or_else(|| prov.auth.first().cloned().unwrap_or_default());
-            return Ok(Route {
-                model: tail.to_string(),
-                env: provider_env(prov, &auth),
-                label: format!("{} · {tail}", prov.name),
-            });
+            let skip_unauthed_or_own = if !head.contains(':') {
+                let catalogs = provider_catalog_ids(home);
+                let own = configured_listing_key(home);
+                let prov_key = format!("plugin:{}:{}", prov.key, prov.id);
+                let tail_low = tail.trim().to_lowercase();
+                let tail_in_prov = catalogs.get(&prov_key).is_some_and(|t| {
+                    t.contains_key(&tail_low)
+                        || tier_base(&tail_low).is_some_and(|b| t.contains_key(b))
+                });
+                let in_own_not_plugin = own.as_deref().is_some_and(|o| {
+                    catalogs
+                        .get(o)
+                        .is_some_and(|t| t.contains_key(&spec.to_lowercase()))
+                        && !tail_in_prov
+                });
+                !plugin_has_auth(home, prov) || in_own_not_plugin
+            } else {
+                false
+            };
+            if !skip_unauthed_or_own {
+                let tail = tail.trim();
+                ensure!(
+                    !tail.is_empty(),
+                    "model spec '{spec}' names provider '{head}' but no model id"
+                );
+                let auth = auth.unwrap_or_else(|| prov.auth.first().cloned().unwrap_or_default());
+                return Ok(Route {
+                    model: tail.to_string(),
+                    env: provider_env(prov, &auth),
+                    label: format!("{} · {tail}", prov.name),
+                });
+            }
+        }
+        let resolved = resolve_model(spec, home)?;
+        let catalogs = provider_catalog_ids(home);
+        let want = resolved.to_lowercase();
+        let in_own = configured_listing_key(home)
+            .is_some_and(|own| catalogs.get(&own).is_some_and(|t| t.contains_key(&want)));
+        if !in_own {
+            let hits: Vec<(&PluginProvider, String)> = provs
+                .iter()
+                .filter(|p| plugin_has_auth(home, p))
+                .filter_map(|p| {
+                    catalogs
+                        .get(&format!("plugin:{}:{}", p.key, p.id))
+                        .and_then(|t| t.get(&want))
+                        .map(|spelled| (p, spelled.clone()))
+                })
+                .collect();
+            if hits.len() == 1 {
+                let (prov, spelled) = &hits[0];
+                let auth = prov.auth.first().cloned().unwrap_or_default();
+                return Ok(Route {
+                    model: spelled.clone(),
+                    env: provider_env(prov, &auth),
+                    label: format!("{} · {spelled}", prov.name),
+                });
+            }
+            if hits.len() > 1 {
+                let choices = hits
+                    .iter()
+                    .map(|(p, s)| format!("{}/{s}", p.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "model '{spec}' is ambiguous across providers — give provider/model: {choices}"
+                );
+            }
         }
         return Ok(Route {
-            model: resolve_model(spec, home)?,
+            model: resolved,
             env: Vec::new(),
             label: String::new(),
         });
@@ -689,7 +750,7 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
     }
     let provs = plugin_providers(home);
     let lookup = |id: &str| -> Vec<(&PluginProvider, String)> {
-        provs
+        let all_hits: Vec<(&PluginProvider, String)> = provs
             .iter()
             .filter_map(|p| {
                 catalogs
@@ -697,7 +758,13 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
                     .and_then(|t| t.get(id))
                     .map(|spelled| (p, spelled.clone()))
             })
-            .collect()
+            .collect();
+        let authed: Vec<(&PluginProvider, String)> = all_hits
+            .iter()
+            .filter(|(p, _)| plugin_has_auth(home, p))
+            .cloned()
+            .collect();
+        if authed.is_empty() { all_hits } else { authed }
     };
     let mut hits = lookup(&want);
     // Tier ids (`swe-2-max`) are not listed: providers like Devin list the
@@ -978,5 +1045,45 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown auth method 'bogus'"), "{err}");
+    }
+
+    #[test]
+    fn unauthenticated_plugin_does_not_hijack_gateway_model_id() {
+        let dir = provider_home();
+        let home = dir.path();
+        fs::write(
+            home.join("plugins/other-sub-manifest.json"),
+            r#"{"providers": [{"id": "deepseek", "name": "DeepSeek",
+                "auth_methods": [{"id": "deepseek-api-key"}]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join("auth.json"),
+            r#"{"commandcode": "k", "plugin:claude:claude-subscription:claude-login": "c"}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join("config.json"),
+            r#"{"base_url": "https://api.commandcode.ai/provider/v1"}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join("provider_models.json"),
+            r#"{
+                "https://api.commandcode.ai/provider/v1": {"rows": ["deepseek/deepseek-v4.1-flash"]},
+                "plugin:other-sub:deepseek": {"rows": ["deepseek-chat"]},
+                "plugin:claude:claude-subscription": {"rows": ["claude-haiku-5-5"]}
+            }"#,
+        )
+        .unwrap();
+        let route = resolve_route("deepseek/deepseek-v4.1-flash", home).unwrap();
+        assert_eq!(route.model, "deepseek/deepseek-v4.1-flash");
+        assert!(route.env.is_empty());
+        let unlisted = resolve_route("deepseek/new-model", home).unwrap();
+        assert_eq!(unlisted.model, "deepseek/new-model");
+        assert!(unlisted.env.is_empty());
+        let authed = resolve_route("claude/claude-haiku-5-5", home).unwrap();
+        assert_eq!(authed.model, "claude-haiku-5-5");
+        assert_eq!(authed.env[0].1, "claude:claude-subscription");
     }
 }

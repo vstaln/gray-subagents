@@ -342,9 +342,12 @@ pub(crate) fn backend(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         if pid != std::env::var("GRAY_PROVIDER_ID").ok().as_deref() {
-            cmd.env_remove("GRAY_AUTH_REF").env_remove("GRAY_BASE_URL");
+            cmd.env_remove("GRAY_AUTH_REF")
+                .env_remove("GRAY_BASE_URL")
+                .env_remove("GRAY_CREDENTIAL_SOURCE");
             match pid {
                 Some(p) => {
+                    cmd.env_remove("GRAY_API_KEY");
                     cmd.envs(crate::model_catalog::provider_identity_env(p, &home()?));
                 }
                 None => {
@@ -357,7 +360,10 @@ pub(crate) fn backend(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
             {
-                cmd.env("GRAY_BASE_URL", b);
+                cmd.env("GRAY_BASE_URL", b)
+                    .env("GRAY_PROVIDER_ID", "")
+                    .env("GRAY_AUTH_REF", "")
+                    .env("GRAY_CREDENTIAL_SOURCE", "");
             }
         }
     }
