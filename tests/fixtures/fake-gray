@@ -9,11 +9,15 @@ import time
 
 args = sys.argv[1:]
 resume = None
-if args[:1] == ["--session"]:
-    resume = args[1]
+provider_arg = None
+while args[:1] in (["--session"], ["--provider"]):
+    if args[0] == "--session":
+        resume = args[1]
+    else:
+        provider_arg = args[1]
     args = args[2:]
 assert args[0] == "-p", args
-prompt = args[1]
+prompt = sys.stdin.read() if args[1] == "-" else args[1]
 json_mode = "--json" in args[2:]
 SID = "fake-child-session"
 mode = os.environ.get("FAKE_MODE", "ok")
@@ -70,6 +74,7 @@ payload = {"prompt": prompt, "cwd": os.getcwd(), "resume": resume,
            "active": os.environ.get("GRAY_SUBAGENTS_ACTIVE"),
            "compact_at": os.environ.get("GRAY_COMPACT_AT"),
            "provider": os.environ.get("GRAY_PROVIDER_ID"),
+           "provider_arg": provider_arg,
            "auth": os.environ.get("GRAY_AUTH_REF"),
            "base_url": os.environ.get("GRAY_BASE_URL")}
 if json_mode:
