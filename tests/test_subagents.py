@@ -754,8 +754,6 @@ class SidecarCase(unittest.TestCase):
         self.assertIn("budget", st["error"])
 
     def test_quiet_ok_phases_do_not_false_stall(self):
-        # Text-only / Q&A phases that succeed with zero tool calls must not
-        # trip the stall guard when steered for follow-up turns.
         sc = Sidecar(dict(self.env, FAKE_MODE="quiet"))
         self.addCleanup(sc.close)
         rid = sc.call("subagent", {"task": "do work"})["run_id"]
