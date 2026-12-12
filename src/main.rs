@@ -211,6 +211,69 @@ pub(crate) fn settings(
     }
     Ok(value)
 }
+#[cfg(target_os = "linux")]
+fn idle_context(args: &Value) -> Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        status: String,
+        session_id: Option<String>,
+        noticed: Option<bool>,
+        name: Option<String>,
+        finished: Option<f64>,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Index {
+        modified: std::time::SystemTime,
+        active: bool,
+        sessions: std::collections::BTreeSet<String>,
+    }
+    let Some(sid) = owner_session(args["session"]["id"].as_str()) else {
+        return Ok(false);
+    };
+    let root = home()?.join("subagents");
+    let dir = root.join("runs");
+    let lock = std::fs::File::open(dir.join(".lock"))?;
+    lock.try_lock_shared()?;
+    let modified = dir.metadata()?.modified()?;
+    let path = root.join("context-index-v1.json");
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(index) = serde_json::from_slice::<Index>(&bytes)
+        && index.modified == modified
+    {
+        return Ok(!index.active && !index.sessions.contains(&sid));
+    }
+    let mut index = Index {
+        modified,
+        active: false,
+        sessions: Default::default(),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs_f64();
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let item: Header = serde_json::from_slice(&std::fs::read(path)?)?;
+        if matches!(
+            item.status.as_str(),
+            "running" | "waiting" | "stopping" | "queued"
+        ) {
+            index.active = true;
+            break;
+        }
+        if let Some(owner) = item.session_id
+            && (item.noticed != Some(true)
+                || (item.name.is_some()
+                    && item.finished.is_none_or(|t| t == 0.0 || now - t <= 86400.0)))
+        {
+            index.sessions.insert(owner);
+        }
+    }
+    write_atomic(&path, &serde_json::to_vec(&index)?)?;
+    Ok(!index.active && !index.sessions.contains(&sid))
+}
 // Retain the tested Python process supervisor while the UI/CLI is native Rust.
 // Embedded source makes the installed executable independent of the source tree.
 pub(crate) fn backend(
@@ -219,6 +282,10 @@ pub(crate) fn backend(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    if matches!(action, "context" | "notices") && idle_context(&args).unwrap_or(false) {
+        return Ok(json!({"text":""}));
+    }
     let cfg = settings(None, None, None, None)?;
     let script = concat!(
         "import sys,json\nns={'__name__':'gray_subagents_backend','__file__':sys.argv[1]}\nexec(compile(open(sys.argv[1],encoding='utf-8').read(),sys.argv[1],'exec'),ns)\nargs=json.load(sys.stdin)\naction=sys.argv[2]\n",
