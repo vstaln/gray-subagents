@@ -982,6 +982,7 @@ mod tests {
                     "GRAY_AUTH_REF".to_string(),
                     "plugin:devin-sub:devin-subscription:devin-login".to_string()
                 ),
+                ("GRAY_CREDENTIAL_SOURCE".to_string(), "plugin".to_string()),
             ]
         );
     }

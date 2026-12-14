@@ -407,6 +407,48 @@ def visible_to(job, sid, cwd):
     return in_scope(job, {sid} if sid else set(), cwd)
 
 
+def session_live(sid):
+    open_path = sessions_dir() / f"{sid}.open"
+    if open_path.is_file():
+        try:
+            fd = os.open(open_path, os.O_RDWR if WINDOWS else os.O_RDONLY)
+        except OSError:
+            return True
+        try:
+            if WINDOWS:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+    running_dir = home() / "running"
+    if running_dir.is_dir():
+        for path in running_dir.glob("*.json"):
+            if not path.stem.isdigit():
+                continue
+            try:
+                row = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if row.get("session") == sid and identity(int(path.stem)) is not None:
+                return True
+    return any(j.get("status") in LIVE and j.get("child_session") == sid for j in all_jobs())
+
+
+def owner_ended(job):
+    owner = job.get("session_id") or ""
+    if not owner or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", owner):
+        return False
+    sdir = sessions_dir()
+    if not (sdir / f"{owner}.open").is_file() and not (sdir / f"{owner}.jsonl").is_file():
+        return False
+    return not session_live(owner)
+
+
 def home():
     return Path(os.environ.get("GRAY_HOME") or Path.home() / ".gray").expanduser().resolve()
 
@@ -1530,7 +1572,7 @@ def stop_job(rid, sid="", everywhere=False):
         sweep()
         if rid and rid not in ("all", "mine"):
             job = read_job(resolve_rid(rid))
-            if not in_scope(job, scope, cwd):
+            if not in_scope(job, scope, cwd) and not owner_ended(job):
                 raise ValueError(f"run {run_handle(job)} belongs to another session"
                                  " — stop your own runs or a sibling")
             jobs = [job]
@@ -2125,21 +2167,24 @@ def completion_notices(cwd, sid="", with_roster=True):
     return out
 
 
-def steer_job(rid, message):
+def steer_job(rid, message, sid=""):
     """Queue a follow-up into the child's own session. A running job hands the
     message to the live child on its stdin, injected at its next model step; a
     message no turn consumed becomes a resume phase. Finished jobs are revived
     by a new supervisor that resumes the recorded child session."""
     if not isinstance(message, str) or not message.strip() or len(message) > 16000 or "\0" in message:
         raise ValueError("message must contain 1-16000 nonempty characters and no NUL")
-    scope = caller_scope()
+    scope = caller_scope(sid)
     cwd = str(Path(os.getcwd()).resolve())
     with registry():
         sweep()
         job = read_job(resolve_rid(rid))
+        adopted_from = None
         if not in_scope(job, scope, cwd):
-            raise ValueError(f"run {run_handle(job)} belongs to another session"
-                             " — steer your own runs or a sibling")
+            if not owner_ended(job):
+                raise ValueError(f"run {run_handle(job)} belongs to another session"
+                                 " — steer your own runs or a sibling")
+            adopted_from = job.get("session_id") or ""
         if job["status"] == "stopping":
             raise ValueError(f"run {rid} is stopping")
         queue = job.setdefault("steer_queue", [])
@@ -2148,9 +2193,11 @@ def steer_job(rid, message):
         queue.append(message)
         job["noticed"] = False
         if job["status"] in LIVE:
+            if adopted_from is not None:
+                job["session_id"] = owner_session(sid)
             write_job(job)
             log_event(job["run_id"], "steered", queued=len(queue),
-                      message=dig(message))
+                      message=dig(message), adopted_from=adopted_from)
             where = ("delivered to the running child at its next step" if job["status"] in ACTIVE
                      else "waiting for a free slot; lands after its first turn")
         else:
@@ -2167,9 +2214,11 @@ def steer_job(rid, message):
                 write_job(job)
                 log_event(job["run_id"], "failed", reason="respawn_failed")
                 raise
+            if adopted_from is not None:
+                job["session_id"] = owner_session(sid)
             write_job(job)
             log_event(job["run_id"], "steered", queued=len(queue),
-                      message=dig(message))
+                      message=dig(message), adopted_from=adopted_from)
             log_event(job["run_id"], "started", supervisor=proc.pid, revived=True)
             where = "resuming the child session now"
     return {"content": f"Steer for {run_handle(job)}: {where}", "queued": len(queue)}
@@ -2834,7 +2883,7 @@ def dispatch(method, params):
         if name == "subagents_stop":
             return stop_job(args.get("run_id"), wire_sid(params), bool(args.get("global")))
         if name == "subagents_steer":
-            return steer_job(args.get("run_id"), args.get("message"))
+            return steer_job(args.get("run_id"), args.get("message"), wire_sid(params))
         raise ValueError(f"unknown tool {name}")
     if method == "command/run":
         if params.get("name") not in ("/subagents", "subagents"):
@@ -2855,7 +2904,7 @@ def dispatch(method, params):
                 return {"text": stop_job(rest[0] if rest else "mine", wire_sid(params),
                                          "--global" in argv)["content"]}
         if argv[:1] == ["steer"] and len(argv) >= 3:
-            return {"text": steer_job(argv[1], " ".join(argv[2:]))["content"]}
+            return {"text": steer_job(argv[1], " ".join(argv[2:]), wire_sid(params))["content"]}
         return {"text": "Usage: /subagents status [RUN_ID]|view RUN_ID [--lines N]|stop [RUN_ID|all] [--global]|steer RUN_ID MESSAGE"}
     raise ValueError(f"unknown method {method}")
 

@@ -293,7 +293,7 @@ pub(crate) fn backend(
         "elif action=='status': result=ns['status_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('all')))\n",
         "elif action=='view': result=ns['view_transcript'](args.get('run_id'),args.get('lines'))\n",
         "elif action=='stop': result=ns['stop_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('global')))\n",
-        "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'])\n",
+        "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'],(args.get('session') or {}).get('id',''))\n",
         "elif action=='context': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''))}\n",
         "elif action=='notices': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),False)}\n",
         "print(json.dumps(result))\n"
@@ -860,7 +860,7 @@ fn open(target: &str) -> Result<Value> {
 /// subagent session and how Claude Code messages a background task.
 /// Raw `gray -p` workers have no supervisor: there is nothing to queue
 /// into, so chat says so instead of steering into the void.
-pub(crate) fn chat(target: &str, message: Vec<String>) -> Result<Value> {
+pub(crate) fn chat(target: &str, message: Vec<String>, sid: Option<&str>) -> Result<Value> {
     let entries = menu_order(collect_entries(true, false)?);
     let entry = resolve_entry(&entries, target).map(|e| {
         (
@@ -871,6 +871,13 @@ pub(crate) fn chat(target: &str, message: Vec<String>) -> Result<Value> {
             e.managed,
         )
     });
+    let steer = |rid: &str| {
+        let mut args = json!({"run_id": rid, "message": message.join(" ")});
+        if let Some(id) = sid.filter(|s| !s.is_empty()) {
+            args["session"] = json!({"id": id});
+        }
+        backend("steer", args, None, None)
+    };
     if let Some((rid, name, status, session, managed)) = entry {
         if message.is_empty() {
             return Ok(open_card(&name, &status, &session, managed));
@@ -885,22 +892,12 @@ pub(crate) fn chat(target: &str, message: Vec<String>) -> Result<Value> {
                 }
             );
         }
-        return backend(
-            "steer",
-            json!({"run_id": rid, "message": message.join(" ")}),
-            None,
-            None,
-        );
+        return steer(&rid);
     }
     if message.is_empty() {
         anyhow::bail!("steer needs a target and a message — steer NAME 'follow-up'");
     }
-    backend(
-        "steer",
-        json!({"run_id": target, "message": message.join(" ")}),
-        None,
-        None,
-    )
+    steer(target)
 }
 
 /// Interpreter for the bundled supervisor: `python3` on unix; elsewhere the
@@ -1703,7 +1700,7 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             args["session"] = owner;
             backend("run", args, None, None)
         }
-        Action::Steer { run_id, message } => chat(&menu_target(&run_id), message),
+        Action::Steer { run_id, message } => chat(&menu_target(&run_id), message, None),
         Action::Entries { all } => entries_json(all),
         Action::Menu => menu(),
         Action::Open { target } => open(&target),
