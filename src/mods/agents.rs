@@ -283,14 +283,16 @@ fn subagent_check(params: &Value, args: &Value) -> Result<String, String> {
 
 /// `subagent_message` — steer a running child; a finished one's `chat` resumes its
 /// session (prime's agent_message.send analogue).
-fn subagent_message(args: &Value) -> Result<String, String> {
+fn subagent_message(params: &Value, args: &Value) -> Result<String, String> {
     let name = args["name"]
         .as_str()
         .ok_or("subagent_message requires name")?;
     let message = args["message"]
         .as_str()
         .ok_or("subagent_message requires message")?;
-    let v = chat(&menu_target(name), vec![message.to_string()]).map_err(|e| e.to_string())?;
+    let sid = session_id(params);
+    let v = chat(&menu_target(name), vec![message.to_string()], Some(&sid))
+        .map_err(|e| e.to_string())?;
     Ok(v["content"]
         .as_str()
         .map(str::to_string)
@@ -381,7 +383,7 @@ pub fn handle_tool(params: &Value) -> (Value, Vec<Value>) {
     let res: Result<String, String> = match name {
         "subagent_spawn" => subagent_spawn(params, args),
         "subagent_check" => subagent_check(params, args),
-        "subagent_message" => subagent_message(args),
+        "subagent_message" => subagent_message(params, args),
         "subagent_stop" => subagent_stop(params, args),
         "subagent_note" => subagent_note(params, args),
         other => {

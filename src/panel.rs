@@ -550,7 +550,7 @@ impl Panel {
         m.scroll = 0;
         m.items.push(Item::User(msg.clone()));
         let target = m.target.clone();
-        match chat(&target, vec![msg]) {
+        match chat(&target, vec![msg], None) {
             Ok(v) => {
                 let t = v["content"].as_str().unwrap_or("sent");
                 self.status = Some(t.lines().next().unwrap_or(t).to_string());
