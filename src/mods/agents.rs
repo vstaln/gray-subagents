@@ -414,7 +414,7 @@ pub fn manifest_tools() -> Value {
          "parameters": {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "the child's task prompt"},
             "tasks": {"description": "batch spawn: 1–8 items, each {prompt|task, name?, model?, effort?, context?, cwd?, isolation?}"},
-            "name": {"type": "string"}, "model": {"type": "string", "description": "model override; omit to inherit the session's model. Leading 'provider/' routes to a connected provider (so gateway ids keep their gateway prefix, e.g. commandcode/deepseek/deepseek-v4.1-flash); bare ids use the session's provider"},
+            "name": {"type": "string"}, "model": {"type": "string", "description": "model override; omit to inherit the session's model. Leading 'provider/' routes to a connected provider (so gateway ids keep their gateway prefix, e.g. openai/gpt-6.2-sol); bare ids use the session's provider"},
             "effort": {"type": "string"},
             "context": {"type": "string", "description": "context ceiling passed as GRAY_COMPACT_AT: '90k', '300k', '1m', or 'auto'; above 200k a Claude model auto-uses its [1m] route — Haiku bills 5x past 100k"},
             "tools": {"type": "string"}, "approve": {"type": "string"},
