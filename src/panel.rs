@@ -89,9 +89,14 @@ fn theme() -> Theme {
 
 enum Item {
     User(String),
+    Thinking(String),
     Text(String),
-    Tool(String, String),
-    Result(String, bool),
+    Tool {
+        id: Option<String>,
+        name: String,
+        summary: String,
+        result: Option<(String, bool)>,
+    },
 }
 
 struct Mini {
@@ -114,6 +119,8 @@ struct Panel {
     confirming: Option<String>,
     mini: Option<Mini>,
     settings: Option<Settings>,
+    show_thinking: bool,
+    hide_tools: bool,
 }
 
 struct Settings {
@@ -197,7 +204,7 @@ fn parse_session(path: &PathBuf) -> Vec<Item> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut items = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
     let mut first_user = true;
     for line in raw.lines() {
         let Ok(d) = serde_json::from_str::<Value>(line) else {
@@ -212,7 +219,10 @@ fn parse_session(path: &PathBuf) -> Vec<Item> {
             match (role, b["type"].as_str().unwrap_or("")) {
                 ("user", "text") => {
                     let t = b["text"].as_str().unwrap_or("");
-                    if t.starts_with("[Context update]") || t.trim().is_empty() {
+                    if t.starts_with("[Context update]")
+                        || t.starts_with("<kit>")
+                        || t.trim().is_empty()
+                    {
                         continue;
                     }
                     let t = if first_user {
@@ -223,6 +233,16 @@ fn parse_session(path: &PathBuf) -> Vec<Item> {
                     first_user = false;
                     items.push(Item::User(t));
                 }
+                ("assistant", "thinking") => {
+                    let t = b["thinking"]
+                        .as_str()
+                        .or_else(|| b["text"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !t.is_empty() {
+                        items.push(Item::Thinking(t.to_string()));
+                    }
+                }
                 ("assistant", "text") => {
                     let t = b["text"].as_str().unwrap_or("").trim();
                     if !t.is_empty() {
@@ -230,16 +250,45 @@ fn parse_session(path: &PathBuf) -> Vec<Item> {
                     }
                 }
                 ("assistant", "tool_use") => {
+                    let id = b["id"].as_str().map(str::to_string);
                     let name = b["name"].as_str().unwrap_or("tool").to_string();
                     let args = b
                         .get("args")
                         .or_else(|| b.get("input"))
                         .unwrap_or(&Value::Null);
-                    items.push(Item::Tool(name.clone(), tool_summary(&name, args)));
+                    items.push(Item::Tool {
+                        id,
+                        name: name.clone(),
+                        summary: tool_summary(&name, args),
+                        result: None,
+                    });
                 }
                 (_, "tool_result") => {
                     let t = result_text(&b["content"]);
-                    items.push(Item::Result(t, b["is_error"].as_bool().unwrap_or(false)));
+                    let is_err = b["is_error"].as_bool().unwrap_or(false);
+                    let tid = b["tool_use_id"].as_str();
+                    let mut attached = false;
+                    if let Some(tid) = tid {
+                        for it in items.iter_mut().rev() {
+                            if let Item::Tool { id, result, .. } = it
+                                && id.as_deref() == Some(tid)
+                            {
+                                *result = Some((t.clone(), is_err));
+                                attached = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !attached {
+                        for it in items.iter_mut().rev() {
+                            if let Item::Tool { result, .. } = it
+                                && result.is_none()
+                            {
+                                *result = Some((t, is_err));
+                                break;
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -248,20 +297,50 @@ fn parse_session(path: &PathBuf) -> Vec<Item> {
     items
 }
 
+fn expand_tabs(s: &str) -> String {
+    if !s.contains('\t') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut col = 0usize;
+    for ch in s.chars() {
+        if ch == '\t' {
+            let n = 4 - (col % 4);
+            for _ in 0..n {
+                out.push(' ');
+            }
+            col += n;
+        } else {
+            out.push(ch);
+            if ch == '\n' {
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+    }
+    out
+}
+
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut out = Vec::new();
-    for para in text.lines() {
+    for raw in text.lines() {
+        let para = expand_tabs(raw);
         if para.trim().is_empty() {
             out.push(String::new());
             continue;
         }
         let mut cur = String::new();
+        let mut started = false;
+        let mut first_row = true;
         for word in para.split(' ') {
             let wl = word.chars().count();
             let cl = cur.chars().count();
             if cl > 0 && cl + 1 + wl > width {
                 out.push(std::mem::take(&mut cur));
+                started = false;
+                first_row = false;
             }
             if wl > width {
                 let chars: Vec<char> = word.chars().collect();
@@ -271,12 +350,15 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
                     }
                     cur = chunk.iter().collect();
                 }
+                started = true;
+                first_row = false;
                 continue;
             }
-            if !cur.is_empty() {
+            if started {
                 cur.push(' ');
             }
             cur.push_str(word);
+            started = started || first_row || !word.is_empty();
         }
         out.push(cur);
     }
@@ -284,9 +366,9 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 fn clip(s: &str, width: usize) -> String {
-    let one = s.lines().next().unwrap_or("");
+    let one = expand_tabs(s.lines().next().unwrap_or(""));
     if one.chars().count() <= width {
-        return one.to_string();
+        return one;
     }
     let mut t: String = one.chars().take(width.saturating_sub(1)).collect();
     t.push('…');
@@ -301,64 +383,449 @@ fn pretty_tool(name: &str) -> String {
     }
 }
 
-fn render_items(items: &[Item], width: usize, th: &Theme) -> Vec<Line<'static>> {
+fn strip_kit(cmd: &str) -> String {
+    let mut out = cmd
+        .trim()
+        .strip_prefix("kit ")
+        .unwrap_or(cmd.trim())
+        .to_string();
+    for sep in ["; ", "&& ", "|| ", "| "] {
+        out = out.replace(&format!("{sep}kit "), sep);
+    }
+    out
+}
+
+fn strip_cd(cmd: &str) -> &str {
+    let mut cur = cmd.trim();
+    while cur.starts_with("cd ") {
+        let Some(end) = cur.find([';', '&']) else {
+            break;
+        };
+        let rest = cur[end..].trim_start_matches([';', '&', ' ']);
+        if rest.is_empty() {
+            break;
+        }
+        cur = rest;
+    }
+    cur
+}
+
+fn format_tool_label(name: &str, summary: &str) -> (String, String) {
+    let lower = name.to_ascii_lowercase();
+    if lower != "bash" && lower != "shell" {
+        return (pretty_tool(name), clip(summary, 200));
+    }
+    let first = summary
+        .lines()
+        .map(strip_cd)
+        .find(|l| !l.is_empty() && !(l.starts_with("cd ") && summary.trim().contains('\n')))
+        .unwrap_or("");
+    let clean = strip_kit(first);
+    let head = clean.split_whitespace().next().unwrap_or("");
+    let rest = clean.strip_prefix(head).unwrap_or("").trim();
+    let first_cmd = clean.split([';', '|', '&']).next().unwrap_or("");
+    if head == "cat"
+        && let Some((_, dest)) = first_cmd.split_once('>')
+    {
+        let dest = dest
+            .trim_start_matches('>')
+            .split("<<")
+            .next()
+            .unwrap_or("");
+        return ("Wrote".into(), dest.trim().to_string());
+    }
+    if head == "sed" && first_cmd.split_whitespace().any(|a| a.starts_with("-i")) {
+        return ("Edited".into(), rest.to_string());
+    }
+    match head {
+        "cat" | "head" | "tail" | "nl" | "sed" => ("Viewed".into(), rest.to_string()),
+        "rg" | "grep" | "ag" => ("Searched".into(), rest.to_string()),
+        "ls" | "find" | "fd" | "tree" => ("Listed".into(), rest.to_string()),
+        "git" => ("Git".into(), rest.to_string()),
+        _ => match clean.split_once("<<") {
+            Some((before, _)) => (
+                "Ran".into(),
+                format!("{} script", before.trim_end_matches([' ', '-'])),
+            ),
+            None => ("Ran".into(), clean),
+        },
+    }
+}
+
+fn thinking_heading(text: &str) -> (Option<String>, &str) {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("**")
+        && let Some(end) = rest.find("**")
+    {
+        let title = rest[..end].trim();
+        if !title.is_empty() && !title.contains('\n') {
+            let body = rest[end + 2..].trim_start_matches(['\r', '\n', ' ']);
+            return (Some(title.to_string()), body);
+        }
+    }
+    (None, trimmed)
+}
+
+fn inline_spans(text: &str, base: Style, th: &Theme) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    let mut buf = String::new();
+    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>, style: Style| {
+        if !buf.is_empty() {
+            spans.push(Span::styled(std::mem::take(buf), style));
+        }
+    };
+    while i < n {
+        if chars[i] == '`'
+            && let Some(rel) = chars[i + 1..].iter().position(|&c| c == '`')
+            && rel > 0
+        {
+            flush(&mut buf, &mut spans, base);
+            let code: String = chars[i + 1..i + 1 + rel].iter().collect();
+            spans.push(Span::styled(
+                code,
+                Style::default().fg(th.accent_soft).bg(th.raised),
+            ));
+            i += rel + 2;
+            continue;
+        }
+        if chars[i] == '['
+            && let Some(close) = chars[i + 1..].iter().position(|&c| c == ']')
+            && close > 0
+            && chars.get(i + close + 2) == Some(&'(')
+            && let Some(end) = chars[i + close + 3..].iter().position(|&c| c == ')')
+        {
+            flush(&mut buf, &mut spans, base);
+            let label: String = chars[i + 1..i + 1 + close].iter().collect();
+            spans.push(Span::styled(
+                label.replace('`', ""),
+                Style::default().fg(th.accent_soft),
+            ));
+            i += close + end + 4;
+            continue;
+        }
+        if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
+            let mut end = None;
+            let mut j = i + 2;
+            while j + 1 < n {
+                if chars[j] == '*' && chars[j + 1] == '*' {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(e) = end
+                && e > i + 2
+            {
+                flush(&mut buf, &mut spans, base);
+                let bold: String = chars[i + 2..e].iter().collect();
+                spans.push(Span::styled(
+                    bold,
+                    Style::default().fg(th.bright).add_modifier(Modifier::BOLD),
+                ));
+                i = e + 2;
+                continue;
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    flush(&mut buf, &mut spans, base);
+    spans
+}
+
+fn wrap_inline(text: &str, width: usize, base: Style, th: &Theme) -> Vec<Vec<Span<'static>>> {
+    let spans = inline_spans(&expand_tabs(text), base, th);
+    let styled: Vec<(char, Style)> = spans
+        .iter()
+        .flat_map(|s| s.content.chars().map(|c| (c, s.style)))
+        .collect();
+    let plain: String = styled.iter().map(|(c, _)| *c).collect();
+    let mut at = 0;
+    wrap(&plain, width)
+        .into_iter()
+        .map(|line| {
+            let mut row: Vec<Span<'static>> = Vec::new();
+            for (i, ch) in line.chars().enumerate() {
+                while i == 0 && ch != ' ' && styled.get(at).is_some_and(|(c, _)| *c == ' ') {
+                    at += 1;
+                }
+                let style = styled.get(at).map_or(base, |(_, s)| *s);
+                at += 1;
+                match row.last_mut() {
+                    Some(last) if last.style == style => last.content.to_mut().push(ch),
+                    _ => row.push(Span::styled(ch.to_string(), style)),
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+fn list_item(line: &str) -> Option<(String, &str)> {
+    if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+        return Some(("• ".into(), rest));
+    }
+    let (num, rest) = line.split_once(". ")?;
+    (!num.is_empty() && num.len() <= 3 && num.chars().all(|c| c.is_ascii_digit()))
+        .then(|| (format!("{num}. "), rest))
+}
+
+fn padded_bg_line(spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line<'static> {
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let mut out = spans;
+    if used < width {
+        out.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(bg),
+        ));
+    }
+    Line::from(out)
+}
+
+fn render_markdown(text: &str, width: usize, th: &Theme) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
-    for it in items {
+    let mut in_code = false;
+    let body_style = Style::default().fg(th.body);
+    let code_style = Style::default().fg(th.accent_soft).bg(th.raised);
+    let bar_style = Style::default().fg(th.faint).bg(th.raised);
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if let Some(fence) = trimmed.strip_prefix("```") {
+            if !in_code {
+                in_code = true;
+                let lang = fence.trim();
+                if !lang.is_empty() {
+                    out.push(padded_bg_line(
+                        vec![
+                            Span::styled("│ ", bar_style),
+                            Span::styled(
+                                lang.to_string(),
+                                Style::default().fg(th.dim).bg(th.raised),
+                            ),
+                        ],
+                        width,
+                        th.raised,
+                    ));
+                }
+            } else {
+                in_code = false;
+            }
+            continue;
+        }
+        if in_code {
+            let expanded = expand_tabs(raw);
+            let inner_w = width.saturating_sub(2).max(8);
+            for chunk in wrap(&expanded, inner_w) {
+                out.push(padded_bg_line(
+                    vec![
+                        Span::styled("│ ", bar_style),
+                        Span::styled(chunk, code_style),
+                    ],
+                    width,
+                    th.raised,
+                ));
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            if out.last().is_some_and(|l| l.width() > 0) {
+                out.push(Line::from(""));
+            }
+            continue;
+        }
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            let h_style = Style::default().fg(th.bright).add_modifier(Modifier::BOLD);
+            for l in wrap_inline(h.trim(), width, h_style, th) {
+                out.push(Line::from(l));
+            }
+            continue;
+        }
+        if let Some((marker, item)) = list_item(trimmed) {
+            let indent = raw.chars().take_while(|c| *c == ' ').count().min(4);
+            let pad = " ".repeat(indent);
+            let hang = marker.chars().count();
+            let avail = width.saturating_sub(indent + hang).max(8);
+            for (idx, l) in wrap_inline(item, avail, body_style, th)
+                .into_iter()
+                .enumerate()
+            {
+                let mut spans = vec![Span::raw(pad.clone())];
+                if idx == 0 {
+                    spans.push(Span::styled(marker.clone(), Style::default().fg(th.accent)));
+                } else {
+                    spans.push(Span::raw(" ".repeat(hang)));
+                }
+                spans.extend(l);
+                out.push(Line::from(spans));
+            }
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" {
+            out.push(Line::from(Span::styled(
+                "─".repeat(width.min(24)),
+                Style::default().fg(th.faint),
+            )));
+            continue;
+        }
+        for l in wrap_inline(raw, width, body_style, th) {
+            out.push(Line::from(l));
+        }
+    }
+    out
+}
+
+fn render_items(
+    items: &[Item],
+    width: usize,
+    th: &Theme,
+    show_thinking: bool,
+    hide_tools: bool,
+) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut hidden_ok = 0usize;
+
+    let flush_hidden = |hidden_ok: &mut usize, out: &mut Vec<Line<'static>>| {
+        if *hidden_ok > 0 {
+            let label = if *hidden_ok == 1 {
+                "  ✓ 1 tool".to_string()
+            } else {
+                format!("  ✓ {} tools", *hidden_ok)
+            };
+            out.push(Line::from(Span::styled(label, Style::default().fg(th.dim))));
+            *hidden_ok = 0;
+        }
+    };
+
+    for (idx, it) in items.iter().enumerate() {
+        let next_is_tool = matches!(items.get(idx + 1), Some(Item::Tool { .. }));
         match it {
             Item::User(t) => {
-                if !out.is_empty() {
+                flush_hidden(&mut hidden_ok, &mut out);
+                if out.last().is_some_and(|l| l.width() > 0) {
                     out.push(Line::from(""));
                 }
-                let lines = wrap(t, width.saturating_sub(2));
+                let lines = wrap(t, width.saturating_sub(3));
                 let shown = lines.len().min(8);
-                for (i, l) in lines.iter().take(shown).enumerate() {
-                    let lead = if i == 0 { "› " } else { "  " };
-                    out.push(Line::from(vec![
-                        Span::styled(lead, Style::default().fg(th.accent)),
-                        Span::styled(l.clone(), Style::default().fg(th.bright)),
-                    ]));
+                let bar = Style::default().fg(th.accent).bg(th.raised);
+                let txt = Style::default().fg(th.bright).bg(th.raised);
+                for l in lines.iter().take(shown) {
+                    out.push(padded_bg_line(
+                        vec![Span::styled("▎ ", bar), Span::styled(l.clone(), txt)],
+                        width,
+                        th.raised,
+                    ));
                 }
                 if lines.len() > shown {
-                    out.push(Line::from(Span::styled(
-                        format!("  … {} more lines", lines.len() - shown),
-                        Style::default().fg(th.dim),
-                    )));
+                    out.push(padded_bg_line(
+                        vec![
+                            Span::styled("▎ ", bar),
+                            Span::styled(
+                                format!("… {} more lines", lines.len() - shown),
+                                Style::default().fg(th.dim).bg(th.raised),
+                            ),
+                        ],
+                        width,
+                        th.raised,
+                    ));
                 }
                 out.push(Line::from(""));
+            }
+            Item::Thinking(t) => {
+                flush_hidden(&mut hidden_ok, &mut out);
+                let (title, body) = thinking_heading(t);
+                let head = match &title {
+                    Some(h) => format!("Thought: {h}"),
+                    None => "Thought".to_string(),
+                };
+                out.push(Line::from(Span::styled(
+                    clip(&head, width),
+                    Style::default().fg(th.dim).add_modifier(Modifier::ITALIC),
+                )));
+                if show_thinking && !body.is_empty() {
+                    let style = Style::default().fg(th.dim).add_modifier(Modifier::ITALIC);
+                    for l in wrap(body, width.saturating_sub(2)) {
+                        out.push(Line::from(vec![
+                            Span::styled("│ ", Style::default().fg(th.faint)),
+                            Span::styled(l, style),
+                        ]));
+                    }
+                    out.push(Line::from(""));
+                }
             }
             Item::Text(t) => {
-                for l in wrap(t, width) {
-                    out.push(Line::from(Span::styled(l, Style::default().fg(th.body))));
+                flush_hidden(&mut hidden_ok, &mut out);
+                if out.last().is_some_and(|l| l.width() > 0) {
+                    out.push(Line::from(""));
                 }
+                out.extend(render_markdown(t, width, th));
                 out.push(Line::from(""));
             }
-            Item::Tool(name, summary) => {
-                let label = pretty_tool(name);
+            Item::Tool {
+                name,
+                summary,
+                result,
+                ..
+            } => {
+                let is_ok = matches!(result, Some((_, false)));
+                if hide_tools && is_ok {
+                    hidden_ok += 1;
+                    continue;
+                }
+                flush_hidden(&mut hidden_ok, &mut out);
+                let (dot, dot_col) = match result {
+                    None => ("◌ ", th.accent_soft),
+                    Some((_, false)) => ("✓ ", th.success),
+                    Some((_, true)) => ("✗ ", th.error),
+                };
+                let (label, arg) = format_tool_label(name, summary);
                 let room = width.saturating_sub(label.chars().count() + 3);
-                out.push(Line::from(vec![
-                    Span::styled("● ", Style::default().fg(th.tool_accent)),
+                let mut spans = vec![
+                    Span::styled(dot, Style::default().fg(dot_col)),
                     Span::styled(
                         label,
-                        Style::default().fg(th.bright).add_modifier(Modifier::BOLD),
+                        Style::default().fg(th.muted).add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(" "),
-                    Span::styled(clip(summary, room), Style::default().fg(th.tool_command)),
-                ]));
-            }
-            Item::Result(t, err) => {
-                let first = t.lines().find(|l| !l.trim().is_empty()).unwrap_or("done");
-                let first = first.split(" · log ").next().unwrap_or(first);
-                out.push(Line::from(vec![
-                    Span::styled("  ⎿ ", Style::default().fg(th.tool_dim)),
-                    Span::styled(
-                        clip(first, width.saturating_sub(4)),
-                        Style::default().fg(if *err { th.error } else { th.muted }),
-                    ),
-                ]));
-                out.push(Line::from(""));
+                ];
+                if !arg.is_empty() && room > 2 {
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(
+                        clip(&arg, room),
+                        Style::default().fg(th.tool_command),
+                    ));
+                }
+                out.push(Line::from(spans));
+                if let Some((text, true)) = result {
+                    let err_lines: Vec<&str> = text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .take(4)
+                        .collect();
+                    for l in err_lines {
+                        out.push(Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(th.error)),
+                            Span::styled(
+                                clip(l, width.saturating_sub(4)),
+                                Style::default().fg(th.error),
+                            ),
+                        ]));
+                    }
+                }
+                if !next_is_tool {
+                    out.push(Line::from(""));
+                }
             }
         }
     }
+    flush_hidden(&mut hidden_ok, &mut out);
     while out.last().is_some_and(|l| l.width() == 0) {
         out.pop();
     }
@@ -375,6 +842,8 @@ impl Panel {
             confirming: None,
             mini: None,
             settings: None,
+            show_thinking: false,
+            hide_tools: false,
         };
         p.reload();
         p
@@ -424,6 +893,14 @@ impl Panel {
         let n = self.entries.len() as i64;
         self.sel = ((self.sel as i64 + delta).rem_euclid(n)) as usize;
         self.confirming = None;
+    }
+
+    fn switch_mini(&mut self, delta: i64) {
+        if self.entries.len() <= 1 {
+            return;
+        }
+        self.move_sel(delta);
+        self.open_mini();
     }
 
     fn do_stop(&mut self) {
@@ -625,7 +1102,7 @@ fn sub_line(r: &AgentRow) -> String {
 
 fn modal_rect(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
     use ratatui::layout::Rect;
-    let w = 104
+    let w = 116
         .min(area.width.saturating_sub(4))
         .max(40.min(area.width));
     let h = area.height.saturating_sub(4).max(12.min(area.height));
@@ -683,33 +1160,14 @@ fn draw(frame: &mut ratatui::Frame, panel: &Panel, th: &Theme) {
         let name = e
             .map(|e| e.row.name.clone())
             .unwrap_or_else(|| m.target.clone());
-        let meta = e
-            .map(|e| format!("  {} · {} · {}", e.row.model, e.status, e.row.stats))
-            .unwrap_or_default();
-        header(
-            frame,
-            row(inner.y),
-            vec![
-                Span::styled(format!("{g} "), Style::default().fg(gc)),
-                Span::styled(
-                    name,
-                    Style::default().fg(th.bright).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(meta, Style::default().fg(th.muted)),
-            ],
-            "esc back",
-            th,
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "─".repeat(w),
-                Style::default().fg(th.faint),
-            ))),
-            row(inner.y + 1),
-        );
+        let pos = if panel.entries.len() > 1 {
+            format!(" {}/{}", panel.sel + 1, panel.entries.len())
+        } else {
+            String::new()
+        };
         let running = e.is_some_and(Panel::running);
         let foot_rows: u16 = 5;
-        let body_top = inner.y + 2;
+        let body_top = inner.y + 3;
         let body_h = bottom.saturating_sub(body_top + foot_rows) as usize;
         let lines: Vec<Line> = if m.items.is_empty() {
             if m.fallback.is_empty() {
@@ -728,10 +1186,43 @@ fn draw(frame: &mut ratatui::Frame, panel: &Panel, th: &Theme) {
                     .collect()
             }
         } else {
-            render_items(&m.items, w, th)
+            render_items(&m.items, w, th, panel.show_thinking, panel.hide_tools)
         };
         let max_scroll = lines.len().saturating_sub(body_h);
         let scroll = m.scroll.min(max_scroll);
+        let right_hdr = if scroll > 0 {
+            format!("↑ {scroll} · esc back")
+        } else {
+            "esc back".to_string()
+        };
+        let meta = e
+            .map(|e| format!("  {} · {} · {}", e.row.model, e.status, e.row.stats))
+            .unwrap_or_default();
+        let meta_room = w.saturating_sub(
+            name.chars().count() + pos.chars().count() + right_hdr.chars().count() + 4,
+        );
+        header(
+            frame,
+            row(inner.y),
+            vec![
+                Span::styled(format!("{g} "), Style::default().fg(gc)),
+                Span::styled(
+                    name,
+                    Style::default().fg(th.bright).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(pos, Style::default().fg(th.dim)),
+                Span::styled(clip(&meta, meta_room), Style::default().fg(th.muted)),
+            ],
+            &right_hdr,
+            th,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(w),
+                Style::default().fg(th.faint),
+            ))),
+            row(inner.y + 1),
+        );
         let start = lines.len().saturating_sub(body_h + scroll);
         let shown: Vec<Line> = lines.into_iter().skip(start).take(body_h).collect();
         frame.render_widget(
@@ -762,10 +1253,6 @@ fn draw(frame: &mut ratatui::Frame, panel: &Panel, th: &Theme) {
                 clip(&format!("failed: {error}"), w),
                 Style::default().fg(th.error),
             )),
-            _ if scroll > 0 => Line::from(Span::styled(
-                format!("↑ {scroll} lines up · end to follow"),
-                Style::default().fg(th.dim),
-            )),
             _ => Line::from(""),
         };
         frame.render_widget(Paragraph::new(activity), row(y));
@@ -786,7 +1273,7 @@ fn draw(frame: &mut ratatui::Frame, panel: &Panel, th: &Theme) {
             Line::from(vec![
                 Span::styled("› ", Style::default().fg(th.accent)),
                 Span::styled("█", Style::default().fg(th.body)),
-                Span::styled(placeholder, Style::default().fg(th.faint)),
+                Span::styled(format!(" {placeholder}"), Style::default().fg(th.faint)),
             ])
         } else {
             let room = w.saturating_sub(3);
@@ -800,20 +1287,36 @@ fn draw(frame: &mut ratatui::Frame, panel: &Panel, th: &Theme) {
         };
         frame.render_widget(Paragraph::new(input_line), row(y + 1));
         y += 3;
-        let hint = if running {
-            "enter send · ↑↓ pgup pgdn scroll · ctrl+d stop · esc back"
+        let mut hints: Vec<&str> = Vec::new();
+        if panel.entries.len() > 1 {
+            hints.push("tab switch");
+        }
+        hints.push(if panel.show_thinking {
+            "ctrl+r hide thinking"
         } else {
-            "enter send · ↑↓ pgup pgdn scroll · ctrl+o open in Gray · esc back"
-        };
+            "ctrl+r thinking"
+        });
+        hints.push(if panel.hide_tools {
+            "ctrl+t show tools"
+        } else {
+            "ctrl+t hide tools"
+        });
+        hints.push(if running {
+            "ctrl+d stop"
+        } else {
+            "ctrl+o open"
+        });
+        let hint = hints.join(" · ");
         if y < bottom + 1 {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    clip(hint, w),
+                    clip(&hint, w),
                     Style::default().fg(th.dim),
                 ))),
                 row(y.min(bottom)),
             );
         }
+        let _ = (th.rose, th.tool_accent, th.tool_dim);
         return;
     }
 
@@ -858,7 +1361,13 @@ fn draw(frame: &mut ratatui::Frame, panel: &Panel, th: &Theme) {
             } else {
                 v.clone()
             };
-            let cursor = if sel && s.editing { "█" } else { "" };
+            let val_style = if sel && s.editing {
+                Style::default().fg(th.bright).bg(th.input)
+            } else if sel {
+                Style::default().fg(th.bright)
+            } else {
+                Style::default().fg(th.muted)
+            };
             lines.push(Line::from(vec![
                 Span::styled(
                     if sel { "› " } else { "  " },
@@ -866,15 +1375,12 @@ fn draw(frame: &mut ratatui::Frame, panel: &Panel, th: &Theme) {
                 ),
                 Span::styled(
                     format!("{k:<13}"),
-                    Style::default().fg(if sel { th.bright } else { th.muted }),
+                    Style::default().fg(if sel { th.bright } else { th.body }),
                 ),
+                Span::styled(shown, val_style),
                 Span::styled(
-                    clip(&format!("{shown}{cursor}"), w.saturating_sub(16)),
-                    Style::default().fg(if v.is_empty() && !(sel && s.editing) {
-                        th.faint
-                    } else {
-                        th.body
-                    }),
+                    if sel && s.editing { "█" } else { "" },
+                    Style::default().fg(th.body),
                 ),
             ]));
         }
@@ -942,7 +1448,7 @@ fn draw(frame: &mut ratatui::Frame, panel: &Panel, th: &Theme) {
         ))),
         row(y + 2),
     );
-    let _ = th.rose;
+    let _ = (th.rose, th.tool_accent, th.tool_dim);
 }
 
 fn tui(panel: &mut Panel) -> Result<()> {
@@ -988,9 +1494,10 @@ fn tui(panel: &mut Panel) -> Result<()> {
         }
 
         if let Some(m) = &mut panel.mini {
+            let input_empty = m.input.is_empty();
             match key.code {
                 KeyCode::Esc => {
-                    if m.input.is_empty() {
+                    if input_empty {
                         panel.mini = None;
                         panel.status = None;
                     } else {
@@ -1006,6 +1513,16 @@ fn tui(panel: &mut Panel) -> Result<()> {
                 KeyCode::PageUp => m.scroll += 15,
                 KeyCode::PageDown => m.scroll = m.scroll.saturating_sub(15),
                 KeyCode::End => m.scroll = 0,
+                KeyCode::Tab => panel.switch_mini(1),
+                KeyCode::BackTab => panel.switch_mini(-1),
+                KeyCode::Right if input_empty => panel.switch_mini(1),
+                KeyCode::Left if input_empty => panel.switch_mini(-1),
+                KeyCode::Char('r') if ctrl => {
+                    panel.show_thinking = !panel.show_thinking;
+                }
+                KeyCode::Char('t') if ctrl => {
+                    panel.hide_tools = !panel.hide_tools;
+                }
                 KeyCode::Char('d') if ctrl => panel.do_stop(),
                 KeyCode::Char('o') if ctrl => {
                     if panel.resume_in_gray() {
@@ -1081,11 +1598,13 @@ fn tui(panel: &mut Panel) -> Result<()> {
     } else {
         let _ = execute!(
             term.backend_mut(),
-            cursor::Show,
-            terminal::LeaveAlternateScreen
+            terminal::LeaveAlternateScreen,
+            cursor::Show
         );
     }
     let _ = terminal::disable_raw_mode();
-    let _ = resume;
+    if resume {
+        std::process::exit(0);
+    }
     Ok(())
 }
