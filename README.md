@@ -265,7 +265,7 @@ over this same supervisor — a mechanics port of
 [prime-agent](https://github.com/PrimeIntellect-ai/prime-agent)'s recursive
 subagent API (MIT-licensed; no prime-agent code is copied):
 
-- `subagent_spawn {prompt, name?, model?, effort?, isolation?}` — admit a
+- `subagent_spawn {prompt, name?, role?, fork?, model?, effort?, isolation?}` — admit a
   child, return a handle immediately, never the answer. `tasks: [...]` fans
   out 1–8 in one admission. Depth-1 is enforced by the supervisor itself;
   no per-session spawn budget — `max_running` caps concurrency (default 128).

@@ -8,7 +8,8 @@ CLI below is the fallback for settings, inspection and steered follow-ups.
 ```
 gray subagents run --name NAME [--model PROVIDER/MODEL]
     [--effort LEVEL] [--context CTX] [--tools CAPS] [--approve CAPS]
-    [--isolation worktree] [--cwd REPO] [--max-phases N] 'task'
+    [--role ROLE] [--fork] [--isolation worktree|none] [--cwd REPO] [--max-phases N] 'task'
+gray subagents roles
 gray subagents status [ID]
 gray subagents view [ID] [--lines N]
 gray subagents steer ID 'follow-up'
@@ -23,6 +24,14 @@ gray subagents settings [--model PROVIDER/MODEL] [--effort LEVEL]
   Claude model uses its `[1m]` route — Haiku bills 5x past 100k).
 - `--model` takes `PLUGIN:AUTH/MODEL`, e.g.
   `claude-sub:claude-login/claude-opus-5-5`.
+- `--role` applies a preset. `explorer`, `worker` and `reviewer` are built in.
+  Your own live in `~/.gray/roles/NAME.toml`, or `.gray/roles/NAME.toml` in a
+  repo, which wins on a name clash. Keys: `instructions` or
+  `instructions_file` (required), `description`, `model`, `effort`, `context`,
+  `tools`, `isolation`. A flag on the run beats the role, and
+  `--isolation none` turns off a role's worktree.
+- `--fork` starts the child with a copy of this session's conversation, so the
+  task can refer to it instead of restating it. It costs the whole context.
 - `--tools` narrows the child's grant via gray-narrow — a child can never
   exceed its parent's set.
 - ID accepts a name, unique hex prefix, a menu number from

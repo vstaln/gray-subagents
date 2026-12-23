@@ -1362,9 +1362,180 @@ def clean_tools(value):
 def clean_isolation(value):
     if value is None:
         return None
+    if value == "none":
+        return None
     if value != "worktree":
-        raise ValueError("isolation must be 'worktree'")
+        raise ValueError("isolation must be 'worktree' or 'none'")
     return value
+
+
+BUILTIN_ROLES = {
+    "explorer": {
+        "description": "Answers one specific codebase question without editing files.",
+        "instructions": (
+            "You answer one well-scoped question about a codebase. Do not create, edit or delete "
+            "files, and run only commands that leave the machine unchanged. Search broadly, then read "
+            "the code that decides the answer. Cite path:line for every claim, separate what you "
+            "confirmed from what you infer, and say plainly what you could not find."),
+    },
+    "worker": {
+        "description": "Implements one owned part of a change.",
+        "instructions": (
+            "You own only the files or area named in the task. You are not alone in the codebase: "
+            "other agents may be editing it. Do not revert or tidy up edits you did not make; adjust "
+            "your work to fit them. Finish the whole assignment, run it through its real entry point, "
+            "and report changed paths with the evidence that they work."),
+    },
+    "reviewer": {
+        "description": "Hunts for demonstrable defects in a change without editing it.",
+        "instructions": (
+            "Review the change adversarially and do not edit it. Read the current contents of every "
+            "changed file and the callers it touches, and run the code. Report only defects you can "
+            "demonstrate, most serious first, each with path:line, the input that triggers it, and "
+            "expected versus actual behaviour. Look for wrong results on empty, boundary, invalid and "
+            "concurrent input, swallowed errors, regressions, and tests that would still pass against "
+            "a broken implementation. If you find nothing real, say so rather than padding with style "
+            "notes."),
+    },
+}
+ROLE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+ROLE_KEYS = ("description", "instructions", "instructions_file", "model", "effort", "context",
+             "tools", "isolation")
+ROLE_ALIASES = {"developer_instructions": "instructions", "reasoning_effort": "effort",
+                "model_reasoning_effort": "effort", "default_isolation": "isolation"}
+
+
+def role_files(cwd):
+    found = {}
+    start = Path(cwd).resolve()
+    project = None
+    for folder in (start, *start.parents):
+        if (folder / ".gray" / "roles").is_dir() and (folder / ".gray").resolve() != home():
+            project = folder / ".gray" / "roles"
+        if project or (folder / ".git").exists():
+            break
+    for source, folder in (("user", home() / "roles"), ("project", project)):
+        if folder and folder.is_dir():
+            for path in sorted(folder.glob("*.toml")):
+                if ROLE_NAME.fullmatch(path.stem):
+                    found[path.stem] = (source, path)
+    return found
+
+
+def read_role(path):
+    try:
+        import tomllib
+    except ImportError:
+        raise ValueError(f"role file {path} needs Python 3.11 or newer") from None
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise ValueError(f"role file {path}: {err}") from None
+    role = {}
+    for key, value in raw.items():
+        key = ROLE_ALIASES.get(key, key)
+        if key == "name":
+            continue
+        if key not in ROLE_KEYS:
+            raise ValueError(f"role file {path}: unknown key '{key}' (use {', '.join(ROLE_KEYS)})")
+        if key in role:
+            raise ValueError(f"role file {path}: '{key}' is set twice")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"role file {path}: '{key}' must be a nonempty string")
+        role[key] = value.strip()
+    extra = role.pop("instructions_file", None)
+    if extra:
+        base = path.parent.resolve()
+        target = (base / extra).resolve()
+        if not target.is_relative_to(base):
+            raise ValueError(f"role file {path}: instructions_file must stay inside {base}")
+        try:
+            text = target.read_text(encoding="utf-8").strip()
+        except (OSError, ValueError) as err:
+            raise ValueError(f"role file {path}: {err}") from None
+        role["instructions"] = "\n\n".join(t for t in (role.get("instructions"), text) if t)
+    if not role.get("instructions"):
+        raise ValueError(f"role file {path}: instructions are required")
+    if len(role["instructions"]) > 32000 or "\0" in role["instructions"]:
+        raise ValueError(f"role file {path}: instructions must be at most 32000 characters")
+    try:
+        clean_effort(role.get("effort"))
+        clean_context(role.get("context"))
+        clean_tools(role.get("tools"))
+        clean_isolation(role.get("isolation"))
+    except ValueError as err:
+        raise ValueError(f"role file {path}: {err}") from None
+    return role
+
+
+def load_role(name, cwd):
+    if name is None:
+        return {}
+    files = role_files(cwd)
+    if isinstance(name, str) and name in files:
+        return read_role(files[name][1])
+    if isinstance(name, str) and name in BUILTIN_ROLES:
+        return BUILTIN_ROLES[name]
+    known = ", ".join(sorted({*BUILTIN_ROLES, *files}))
+    raise ValueError(f"unknown role '{name}' (available: {known})")
+
+
+def list_roles(cwd):
+    files = role_files(cwd)
+    lines = []
+    for name in sorted({*BUILTIN_ROLES, *files}):
+        source, path = files.get(name, ("built in", None))
+        try:
+            role = read_role(path) if path else BUILTIN_ROLES[name]
+        except ValueError as err:
+            lines.append(f"{name} ({source}): broken, {err}")
+            continue
+        about = role.get("description") or role["instructions"].splitlines()[0][:120]
+        extras = [f"{k} {role[k]}" for k in ("model", "effort", "context", "tools", "isolation")
+                  if role.get(k)]
+        lines.append(f"{name} ({', '.join([source, *extras])}): {about}")
+    return {"content": "\n".join(lines), "names": sorted({*BUILTIN_ROLES, *files})}
+
+
+def fork_session(source, rid, cwd):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", source or ""):
+        raise ValueError("fork needs a parent session")
+    folder = home() / "sessions"
+    try:
+        data = (folder / f"{source}.jsonl").read_bytes()
+    except OSError:
+        raise ValueError("fork needs a saved parent session") from None
+    data = data[:data.rfind(b"\n") + 1]
+    head, _, body = data.partition(b"\n")
+    if not body:
+        raise ValueError("fork needs a parent session with messages")
+    header = json.loads(head)
+    same_cwd = header.get("cwd") == cwd
+    new = f"{source[:100]}-sub-{rid[:8]}"
+    header.update(id=new, timestamp=int(time.time() * 1000), cwd=cwd, origin="subagent")
+    try:
+        media = folder / f"{source}.media"
+        if media.is_dir():
+            shutil.copytree(media, folder / f"{new}.media")
+        fd = os.open(folder / f"{new}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(json.dumps(header).encode("utf-8") + b"\n" + body)
+    except OSError as err:
+        drop_fork(new)
+        raise ValueError(f"could not fork the parent session: {err}") from None
+    if same_cwd:
+        for ext in ("prefix", "system.json"):
+            with contextlib.suppress(OSError):
+                shutil.copy2(folder / f"{source}.{ext}", folder / f"{new}.{ext}")
+    return new
+
+
+def drop_fork(sid):
+    folder = home() / "sessions"
+    for ext in ("jsonl", "prefix", "system.json"):
+        with contextlib.suppress(OSError):
+            (folder / f"{sid}.{ext}").unlink()
+    shutil.rmtree(folder / f"{sid}.media", ignore_errors=True)
 
 
 def clean_cwd(value):
@@ -1891,30 +2062,44 @@ def spawn_jobs(args, session):
                 raise ValueError("name must match [a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
             if name in RESERVED or RUN_ID.fullmatch(name):
                 raise ValueError(f"name '{name}' is reserved")
-        context = clean_context(first_set(item.get("context"), args.get("context"),
+        base = clean_cwd(first_set(item.get("cwd"), args.get("cwd"), cwd))
+        role_name = first_set(item.get("role"), args.get("role"))
+        try:
+            role = load_role(role_name, base)
+        except ValueError as err:
+            raise ValueError(f"{at}{err}") from None
+        fork = first_set(item.get("fork"), args.get("fork")) or False
+        if not isinstance(fork, bool):
+            raise ValueError(f"{at}fork must be true or false")
+        context = clean_context(first_set(item.get("context"), args.get("context"), role.get("context"),
                                           os.environ.get("GRAY_COMPACT_AT")))
         # The settings default (`gray subagents settings --model`) arrives as
         # GRAY_MODEL in our env. It must route like an explicit --model: left
         # in the inherited env, a 'plugin:auth/model' spec reached the child
         # unsplit and was sent to the parent's provider as a model id (404).
         model, provider_env, provider_label, provider_arg = resolve_route(
-            first_set(item.get("model"), args.get("model"),
+            first_set(item.get("model"), args.get("model"), role.get("model"),
                       os.environ.get("GRAY_MODEL") or None), context)
         if not provider_env and not provider_arg:
             provider_env = {k: os.environ[k] for k in
                             ("GRAY_PROVIDER_ID", "GRAY_AUTH_REF", "GRAY_BASE_URL", "GRAY_MODEL")
                             if os.environ.get(k)}
-        effort = clean_effort(first_set(item.get("effort"), args.get("effort")))
-        tools = clean_tools(first_set(item.get("tools"), args.get("tools")))
+        effort = clean_effort(first_set(item.get("effort"), args.get("effort"), role.get("effort")))
+        tools = clean_tools(first_set(item.get("tools"), args.get("tools"), role.get("tools")))
         approve = clean_tools(first_set(item.get("approve"), args.get("approve")))
-        isolation = clean_isolation(first_set(item.get("isolation"), args.get("isolation")))
-        base = clean_cwd(first_set(item.get("cwd"), args.get("cwd"), cwd))
+        isolation = clean_isolation(first_set(item.get("isolation"), args.get("isolation"),
+                                              role.get("isolation")))
         if isolation == "worktree" and not is_git_repo(base):
             raise ValueError(f"{at}isolation: worktree needs a git repo — {base} is not one"
                              "; pass cwd: <repo>")
         timeout = clean_timeout(first_set(item.get("timeout"), args.get("timeout"), ttl))
         max_phases = clean_max_phases(first_set(item.get("max_phases"), args.get("max_phases"))) or default_phases
-        prompt = ("You are a subagent of a parent Gray session.\n\n"
+        opening = ("You are now a subagent forked from the conversation above, which is background. "
+                   "The parent continues it separately; do only the task below."
+                   if fork else "You are a subagent of a parent Gray session.")
+        if role:
+            opening += f"\n\n# Role: {role_name}\n\n{role['instructions']}"
+        prompt = (f"{opening}\n\n"
                   f"# Task\n\n{task}\n\nWork only on this assignment. Do not spawn more agents. "
                   "If blocked, report the blocker; do not guess unapproved decisions. "
                   "Return findings, changed paths, and verification in your final answer.")
@@ -1924,10 +2109,12 @@ def spawn_jobs(args, session):
                              effort=effort,
                              context=context, tools=tools,
                              approve=approve, isolation=isolation, timeout=timeout,
-                             max_phases=max_phases, cwd=base))
+                             max_phases=max_phases, cwd=base, fork=fork,
+                             role=role_name or ""))
     # Materialize outside the registry lock: uuids, narrowing plans (a
     # subprocess), worktrees (git) — no other run should wait on them.
-    worktrees = []
+    worktrees, forks = [], []
+    parent = args.get("fork_from") or ""
     try:
         for p in prepared:
             rid = p["rid"] = uuid.uuid4().hex
@@ -1952,9 +2139,15 @@ def spawn_jobs(args, session):
             if p["isolation"] == "worktree":
                 worktree, branch = make_worktree(p["cwd"], rid, p["name"] or f"run-{rid[:6]}")
                 worktrees.append((p["cwd"], worktree, branch))
+            p["fork_session"] = ""
+            if p["fork"]:
+                p["fork_session"] = fork_session(parent, rid, worktree or p["cwd"])
+                forks.append(p["fork_session"])
             p.update(narrow_env=narrow_env, narrow_note=narrow_note,
                      worktree=worktree, branch=branch)
     except Exception:
+        for sid in forks:
+            drop_fork(sid)
         for repo, wt, br in worktrees:
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 drop_worktree(repo, wt, br)
@@ -1982,6 +2175,7 @@ def spawn_jobs(args, session):
                        tools=p["tools"] or "", narrow_env=p["narrow_env"],
                        narrow_note=p["narrow_note"], isolation=p["isolation"] or "",
                        worktree=p["worktree"], branch=p["branch"],
+                       role=p["role"], fork_session=p["fork_session"],
                        tool_count=0, write_count=0, worktree_note="",
                        cwd=p["cwd"], session_id=owner_session(session.get("id") or ""), binary=str(Path(binary).resolve()),
                        timeout=p["timeout"], max_phases=p["max_phases"], depth=depth,
@@ -2819,7 +3013,7 @@ def supervise(rid):
                     return
                 phases = job.setdefault("phases", [])
                 if not phases:
-                    prompt, resume_sid, kind = job["prompt"], None, "task"
+                    prompt, resume_sid, kind = job["prompt"], job.get("fork_session") or None, "task"
                 else:
                     queue = job.setdefault("steer_queue", [])
                     if not queue:

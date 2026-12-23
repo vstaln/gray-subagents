@@ -71,6 +71,13 @@ enum Action {
         /// runs edit the same repository so they cannot collide.
         #[arg(long)]
         isolation: Option<String>,
+        /// Preset for instructions, model, effort, context, tools and
+        /// isolation; `gray subagents roles` lists them.
+        #[arg(long)]
+        role: Option<String>,
+        /// Start the child with a copy of this session's conversation.
+        #[arg(long)]
+        fork: bool,
         /// Working directory for the child, and the repo a worktree is cut
         /// from with --isolation. Defaults to this session's cwd.
         #[arg(long)]
@@ -80,6 +87,8 @@ enum Action {
         #[arg(long)]
         max_phases: Option<u32>,
     },
+    #[command(about = "List the roles a run can take")]
+    Roles,
     #[command(about = "Send a follow-up to a run; a finished run resumes its session")]
     Steer {
         run_id: String,
@@ -290,6 +299,7 @@ pub(crate) fn backend(
     let script = concat!(
         "import sys,json\nns={'__name__':'gray_subagents_backend','__file__':sys.argv[1]}\nexec(compile(open(sys.argv[1],encoding='utf-8').read(),sys.argv[1],'exec'),ns)\nargs=json.load(sys.stdin)\naction=sys.argv[2]\n",
         "if action=='run': result=ns['spawn_jobs'](args,args.get('session') or {'cwd':__import__('os').getcwd()})\n",
+        "elif action=='roles': result=ns['list_roles'](__import__('os').getcwd())\n",
         "elif action=='status': result=ns['status_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('all')))\n",
         "elif action=='view': result=ns['view_transcript'](args.get('run_id'),args.get('lines'))\n",
         "elif action=='stop': result=ns['stop_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('global')))\n",
@@ -413,7 +423,7 @@ pub(crate) fn backend(
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 fn manifest() -> Value {
-    let mut m = json!({"name":"subagents","version":env!("CARGO_PKG_VERSION"),"protocol":"1.1","widget":true,"tools":[],"capabilities":["widget.override","host.say"],"completion":[{"arg":"run","description":"start a named subagent run"},{"arg":"status","description":"list this session's runs, or show one"},{"arg":"view","description":"transcript tail of a run"},{"arg":"steer","description":"message a run; resumes a finished one"},{"arg":"stop","description":"cancel a run, or all of this session's"},{"arg":"settings","description":"default model, effort, context, concurrency"}],"commands":["/subagents"],"command_descriptions":{"/subagents":"launch and manage subagents"},"hooks":["prompt/context","tool/before"],"subcommands":["subagents"],"turn_local":{"/subagents":["","status","view"]}});
+    let mut m = json!({"name":"subagents","version":env!("CARGO_PKG_VERSION"),"protocol":"1.1","widget":true,"tools":[],"capabilities":["widget.override","host.say"],"completion":[{"arg":"run","description":"start a named subagent run"},{"arg":"status","description":"list this session's runs, or show one"},{"arg":"roles","description":"list the roles a run can take"},{"arg":"view","description":"transcript tail of a run"},{"arg":"steer","description":"message a run; resumes a finished one"},{"arg":"stop","description":"cancel a run, or all of this session's"},{"arg":"settings","description":"default model, effort, context, concurrency"}],"commands":["/subagents"],"command_descriptions":{"/subagents":"launch and manage subagents"},"hooks":["prompt/context","tool/before"],"subcommands":["subagents"],"turn_local":{"/subagents":["","status","view"]}});
     // Folded-in surfaces ride this manifest too: gray-narrow's tools
     // (narrow_delegate) plus the subagent_* model-facing tools.
     let mut tools: Vec<Value> = narrow::manifest_narrow()
@@ -1590,7 +1600,7 @@ pub(crate) fn resolve_model(spec: &str) -> Result<String> {
     model_catalog::resolve_model(spec, &home()?)
 }
 
-const USAGE: &str = "Subagents: spawn with `kit subagent_spawn`, never `gray subagents run`. Fan independent work out with `tasks` (1-8). A finished child's report arrives as your next message: end your turn instead of polling with `kit subagent_check`. `kit subagent_message` steers a running child or gives an idle named one more work, `kit subagent_stop` ends. Pass a descriptive `name`; omit `model` to inherit the session's model, or prefix with a connected provider (`provider/model`, e.g. `openai/gpt-6.2-sol`) when routing across providers. Set `isolation: worktree` when parallel runs edit one repo, and pass `cwd: <repo>` when this session's cwd is not that repo — a worktree is cut from `cwd` (default: this session's cwd) and a non-repo base fails before the child starts. Runs are detached and outlive this session. The `gray subagents` CLI is the fallback; `--help` documents it.";
+const USAGE: &str = "Subagents: spawn with `kit subagent_spawn`, never `gray subagents run`. Fan independent work out with `tasks` (1-8). A finished child's report arrives as your next message: end your turn instead of polling with `kit subagent_check`. `kit subagent_message` steers a running child or gives an idle named one more work, `kit subagent_stop` ends. Pass a descriptive `name`; omit `model` to inherit the session's model, or prefix with a connected provider (`provider/model`, e.g. `openai/gpt-6.2-sol`) when routing across providers. `role` applies a preset (built in: explorer, worker, reviewer; your own go in `~/.gray/roles/NAME.toml` or the repo's `.gray/roles/`), and `fork: true` starts the child with a copy of this conversation. Set `isolation: worktree` when parallel runs edit one repo, and pass `cwd: <repo>` when this session's cwd is not that repo — a worktree is cut from `cwd` (default: this session's cwd) and a non-repo base fails before the child starts. Runs are detached and outlive this session. The `gray subagents` CLI is the fallback; `--help` documents it.";
 
 const USAGE_DETAIL: &str = include_str!("../AGENTS.md");
 
@@ -1657,6 +1667,8 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             tools,
             approve,
             isolation,
+            role,
+            fork,
             cwd,
             max_phases,
         } => {
@@ -1671,8 +1683,17 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
                 args["approve"] = json!(approve);
             }
             if let Some(isolation) = isolation {
-                anyhow::ensure!(isolation == "worktree", "isolation must be 'worktree'");
+                anyhow::ensure!(
+                    matches!(isolation.as_str(), "worktree" | "none"),
+                    "isolation must be 'worktree' or 'none'"
+                );
                 args["isolation"] = json!(isolation);
+            }
+            if let Some(role) = role {
+                args["role"] = json!(role);
+            }
+            if fork {
+                args["fork"] = json!(true);
             }
             if let Some(max_phases) = max_phases {
                 args["max_phases"] = json!(max_phases);
@@ -1689,6 +1710,9 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             if let Some(name) = name {
                 args["name"] = json!(name);
             }
+            if let Some(sid) = known_session(session) {
+                args["fork_from"] = json!(sid);
+            }
             // Owner: the wire session (its id may be empty), then env, then the
             // process tree. The object always travels so the cwd survives.
             let mut owner = session
@@ -1701,6 +1725,7 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             args["session"] = owner;
             backend("run", args, None, None)
         }
+        Action::Roles => backend("roles", json!({}), None, None),
         Action::Steer { run_id, message } => chat(&menu_target(&run_id), message, None),
         Action::Entries { all } => entries_json(all),
         Action::Menu => menu(),
@@ -1935,13 +1960,21 @@ fn sidecar() -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn known_session(session: Option<&Value>) -> Option<String> {
+    session
+        .and_then(|s| s["id"].as_str())
+        .map(str::to_owned)
+        .or_else(|| std::env::var("GRAY_SESSION_ID").ok())
+        .filter(|s| !s.is_empty())
+}
+
 /// `/subagents NAME` and `/subagents 3` select like `open NAME`/`open 3` —
 /// the menu's whole point is one-word selection. Applies to the CLI and
 /// the sidecar argv alike.
 fn preprocess(mut argv: Vec<String>) -> Vec<String> {
     const VERBS: &[&str] = &[
         "settings", "run", "steer", "status", "view", "stop", "widget", "manifest", "menu", "open",
-        "entries", "help",
+        "entries", "help", "roles",
     ];
     if argv.len() == 2 && !argv[1].starts_with('-') && !VERBS.contains(&argv[1].as_str()) {
         argv.insert(1, "open".to_string());
