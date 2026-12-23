@@ -294,6 +294,7 @@ pub(crate) fn backend(
         "elif action=='view': result=ns['view_transcript'](args.get('run_id'),args.get('lines'))\n",
         "elif action=='stop': result=ns['stop_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('global')))\n",
         "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'],(args.get('session') or {}).get('id',''))\n",
+        "elif action=='adopt': result=ns['adopt_runs'](args['source'],args['session']['id'])\n",
         "elif action=='context': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''))}\n",
         "elif action=='notices': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),False)}\n",
         "print(json.dumps(result))\n"
@@ -1767,7 +1768,46 @@ fn present(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
+fn continued_from(sid: &str) -> Option<String> {
+    let path = home().ok()?.join("sessions").join(format!("{sid}.jsonl"));
+    let file = io::BufReader::new(std::fs::File::open(path).ok()?);
+    let first = file
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .find(|row| row["message"]["role"] == "user")?;
+    let text = first["message"]["content"]
+        .as_array()?
+        .iter()
+        .find_map(|block| block["text"].as_str())?;
+    let line = text.lines().next()?.strip_suffix('.')?;
+    let source = match line.strip_prefix("Continue from chat ") {
+        Some(id) => id,
+        None => {
+            line.strip_prefix("Continue from the \"")?
+                .strip_suffix(')')?
+                .rsplit_once("\" chat (")?
+                .1
+        }
+    };
+    Some(source.to_string())
+}
+
+fn adopt_continued_runs(sid: &str) -> bool {
+    let Some(source) = continued_from(sid) else {
+        return true;
+    };
+    backend(
+        "adopt",
+        json!({"source": source, "session": {"id": sid}}),
+        None,
+        None,
+    )
+    .is_ok_and(|v| v["done"] == true)
+}
+
 fn sidecar() -> Result<()> {
+    let mut adoption_checked: Option<String> = None;
     for line in io::stdin().lock().lines() {
         let Ok(req) = serde_json::from_str::<Value>(&line?) else {
             continue;
@@ -1813,6 +1853,12 @@ fn sidecar() -> Result<()> {
                 } else {
                     let cwd = req["params"]["cwd"].as_str().unwrap_or("");
                     let session = req["params"].get("session").cloned().unwrap_or(json!({}));
+                    if let Some(sid) = session["id"].as_str().filter(|s| !s.is_empty())
+                        && adoption_checked.as_deref() != Some(sid)
+                        && adopt_continued_runs(sid)
+                    {
+                        adoption_checked = Some(sid.to_string());
+                    }
                     let notices =
                         backend("context", json!({"cwd":cwd,"session":session}), None, None)
                             .ok()

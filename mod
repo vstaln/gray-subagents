@@ -2167,6 +2167,35 @@ def completion_notices(cwd, sid="", with_roster=True):
     return out
 
 
+def adopt_runs(source, sid):
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s or "") for s in (source, sid)) or source == sid:
+        return {"done": True, "adopted": 0}
+    with registry():
+        if session_live(source):
+            return {"done": False, "adopted": 0}
+        adopted = 0
+        for job in all_jobs():
+            if job.get("session_id") != source or (job["status"] not in LIVE and job.get("noticed")):
+                continue
+            job["session_id"] = sid
+            write_job(job)
+            log_event(job["run_id"], "adopted", adopted_from=source)
+            adopted += 1
+        old_inbox = home() / "cron" / "inbox" / source
+        for path in sorted(old_inbox.glob("*.json")) if old_inbox.is_dir() else []:
+            try:
+                name = json.loads(path.read_text(encoding="utf-8")).get("name") or ""
+                if not name.startswith("subagent/"):
+                    continue
+                inbox = home() / "cron" / "inbox" / sid
+                inbox.mkdir(parents=True, exist_ok=True)
+                os.replace(path, inbox / path.name)
+                adopted += 1
+            except (OSError, ValueError, AttributeError):
+                continue
+    return {"done": True, "adopted": adopted}
+
+
 def steer_job(rid, message, sid=""):
     """Queue a follow-up into the child's own session. A running job hands the
     message to the live child on its stdin, injected at its next model step; a
