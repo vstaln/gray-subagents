@@ -25,3 +25,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Subagent roles in `mod` follow the role file shape, layering and built-in
+`explorer`/`worker` guidance of OpenAI Codex (codex-rs/agent-roles and
+codex-rs/core/src/agent/role.rs), and the persona fields and verifier lens of
+xAI Grok Build (xai-grok-subagent-resolution and xai-grok-shell). Both were
+reworded and reimplemented in Python.
+Upstream: https://github.com/openai/codex, Copyright 2025 OpenAI
+Upstream: https://github.com/xai-org/grok-build, Copyright 2023-2026 SpaceXAI
+Licensed under the Apache License, Version 2.0:
+https://www.apache.org/licenses/LICENSE-2.0

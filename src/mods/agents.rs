@@ -141,14 +141,20 @@ fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
             run["name"] = json!(name);
         }
     }
-    for t in ["tools", "approve", "cwd"] {
+    if let Some(fork) = args["fork"].as_bool() {
+        run["fork"] = json!(fork);
+    }
+    if let Some(sid) = crate::known_session(params.get("session")) {
+        run["fork_from"] = json!(sid);
+    }
+    for t in ["tools", "approve", "cwd", "role"] {
         if let Some(v) = args[t].as_str().filter(|s| !s.is_empty()) {
             run[t] = json!(v);
         }
     }
     if let Some(i) = args["isolation"].as_str().filter(|s| !s.is_empty()) {
-        if i != "worktree" {
-            return Err("isolation must be 'worktree'".into());
+        if !matches!(i, "worktree" | "none") {
+            return Err("isolation must be 'worktree' or 'none'".into());
         }
         run["isolation"] = json!(i);
     }
@@ -178,7 +184,7 @@ fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
         .map(|(i, r)| {
             let mut handle = json!({"id": r, "name": names.get(i).cloned().unwrap_or(Value::Null)});
             if let Some(job) = job_record(r.as_str().unwrap_or_default()) {
-                for key in ["model", "effort"] {
+                for key in ["role", "model", "effort"] {
                     if let Some(v) = job[key].as_str().filter(|s| !s.is_empty()) {
                         handle[key] = json!(v);
                     }
@@ -413,9 +419,11 @@ pub fn manifest_tools() -> Value {
          "description": "Admit a supervised subagent child (same supervisor as `gray subagents run`). Returns a handle immediately — never the child's answer; the child's report arrives as your next message on its own, so end your turn instead of polling. To give an idle named child more work, use subagent_message with its name instead of spawning again. Depth-1 only; cap: max_running setting (default 128) concurrent. `tasks` fans out 1–8 children in one admission.",
          "parameters": {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "the child's task prompt"},
-            "tasks": {"description": "batch spawn: 1–8 items, each {prompt|task, name?, model?, effort?, context?, cwd?, isolation?}"},
+            "tasks": {"description": "batch spawn: 1–8 items, each {prompt|task, name?, model?, effort?, context?, cwd?, isolation?, role?, fork?}"},
             "name": {"type": "string"}, "model": {"type": "string", "description": "model override; omit to inherit the session's model. Leading 'provider/' routes to a connected provider (so gateway ids keep their gateway prefix, e.g. openai/gpt-6.2-sol); bare ids use the session's provider"},
             "effort": {"type": "string"},
+            "role": {"type": "string", "description": "preset for instructions, model, effort, context, tools and isolation: explorer, worker, reviewer, or a name from ~/.gray/roles/*.toml or the repo's .gray/roles/*.toml. Values passed here override the role's"},
+            "fork": {"type": "boolean", "description": "start the child with a copy of this conversation; use it when the task depends on context that is long to restate"},
             "context": {"type": "string", "description": "context ceiling passed as GRAY_COMPACT_AT: '90k', '300k', '1m', or 'auto'; above 200k a Claude model auto-uses its [1m] route — Haiku bills 5x past 100k"},
             "tools": {"type": "string"}, "approve": {"type": "string"},
             "cwd": {"type": "string", "description": "repo path for the child: its working directory, and the repo a worktree is cut from. Defaults to this session's cwd; required when isolation is set and that cwd is not a git repo"},
