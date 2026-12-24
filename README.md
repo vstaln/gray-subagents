@@ -98,6 +98,7 @@ gray subagents 2                     # select row 2 → its open card
 gray subagents view watcher --lines 40   # transcript tail: task, tool calls, replies
 gray subagents steer watcher "follow-up instructions"
 gray subagents steer last "redirect the newest run"
+gray subagents steer watcher --attach shot.png "the layout breaks like this"
 gray subagents stop watcher
 ```
 
@@ -164,6 +165,10 @@ worker's name, session slug, or pid all the same.
   message), so a live turn sees it at its next step rather than at turn end;
   a child binary without that support falls back to queue-then-resume.
   Steering is per-phase: each phase gets the run's timeout fresh.
+- `--attach PATH` (up to 8) sends files along. The message ends with an
+  `Attached files:` list of their absolute paths. A phase that starts from the
+  message carries images, PDFs, audio and video as real attachments; a live
+  turn takes text only, so the child opens the listed paths itself.
 
 Every phase is a `gray -p --json` child; the supervisor parses its NDJSON
 rows for the session id, live `activity` (last tool/detail — shown by
@@ -271,7 +276,7 @@ subagent API (MIT-licensed; no prime-agent code is copied):
   no per-session spawn budget — `max_running` caps concurrency (default 128).
 - `subagent_check {targets?, wait_ms?}` — typed snapshots (name, status,
   settled, activity, transcript-tail preview) without steering.
-- `subagent_message {name, message}` — steer a running child; a finished one's
+- `subagent_message {name, message, attachments?}` — steer a running child; a finished one's
   session resumes.
 - `subagent_stop {name}` — stop a run (foreign workers included).
 - `subagent_note {message}` — append to `~/.gray/subagents/notes/<sid>.md`

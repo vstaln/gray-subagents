@@ -16,7 +16,7 @@ use gray_subagents::widget::{AgentState, quota_note};
 
 use crate::{
     Entry, backend, chat, collect_entries, foreign_stop, home, menu_order, menu_target,
-    owner_session, resolve_entry,
+    owner_session, resolve_entry, rooted,
 };
 
 const COLLECT_MAX_WAIT_MS: u64 = 120_000;
@@ -290,9 +290,29 @@ fn subagent_message(params: &Value, args: &Value) -> Result<String, String> {
     let message = args["message"]
         .as_str()
         .ok_or("subagent_message requires message")?;
+    let files = match &args["attachments"] {
+        Value::Null => Vec::new(),
+        Value::Array(files) => files
+            .iter()
+            .map(|f| f.as_str().map(PathBuf::from))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("attachments must be a list of file paths")?,
+        Value::String(file) => vec![PathBuf::from(file)],
+        _ => return Err("attachments must be a list of file paths".into()),
+    };
+    let cwd = params
+        .pointer("/session/cwd")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let files = rooted(cwd, files).map_err(|e| e.to_string())?;
     let sid = session_id(params);
-    let v = chat(&menu_target(name), vec![message.to_string()], Some(&sid))
-        .map_err(|e| e.to_string())?;
+    let v = chat(
+        &menu_target(name),
+        vec![message.to_string()],
+        &files,
+        Some(&sid),
+    )
+    .map_err(|e| e.to_string())?;
     Ok(v["content"]
         .as_str()
         .map(str::to_string)
@@ -432,7 +452,8 @@ pub fn manifest_tools() -> Value {
          "preview": "{name}\n{message|full}",
          "description": "Message a child: steers a running run, resumes a finished one's session (agent_message analogue). Prefer this over a new spawn when an idle named child already holds the context.",
          "parameters": {"type": "object", "properties": {
-            "name": {"type": "string"}, "message": {"type": "string"}},
+            "name": {"type": "string"}, "message": {"type": "string"},
+            "attachments": {"type": "array", "items": {"type": "string"}, "description": "paths of images or files to send along (max 8)"}},
          "required": ["name", "message"]}},
         {"name": "subagent_stop", "direct": true,
          "label": "Stopped",

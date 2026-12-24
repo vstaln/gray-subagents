@@ -83,8 +83,10 @@ enum Action {
     #[command(about = "Send a follow-up to a run; a finished run resumes its session")]
     Steer {
         run_id: String,
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required_unless_present = "attach", num_args = 1..)]
         message: Vec<String>,
+        #[arg(long, value_name = "PATH", help = "Attach a file (repeatable)")]
+        attach: Vec<PathBuf>,
     },
     #[command(hide = true)]
     Entries {
@@ -855,13 +857,73 @@ fn open(target: &str) -> Result<Value> {
     ))
 }
 
+const MAX_FILES: usize = 8;
+
+pub(crate) fn rooted(cwd: &str, files: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let base = std::env::current_dir()?.join(cwd);
+    Ok(files.into_iter().map(|file| base.join(file)).collect())
+}
+
+fn file_word(path: &std::path::Path) -> Result<String> {
+    let path = path
+        .to_str()
+        .with_context(|| format!("{} is not a UTF-8 path", path.display()))?;
+    if path
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/\\:._-~+=@".contains(c))
+    {
+        return Ok(path.to_string());
+    }
+    let path = if cfg!(windows) {
+        format!("/{}", path.replace('\\', "/"))
+    } else {
+        path.to_string()
+    };
+    let mut word = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/:._-~".contains(&b) {
+            word.push(b as char);
+        } else {
+            word.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(word)
+}
+
+fn with_files(message: &str, files: &[PathBuf]) -> Result<String> {
+    if files.is_empty() {
+        return Ok(message.to_string());
+    }
+    anyhow::ensure!(
+        files.len() <= MAX_FILES,
+        "a message carries at most {MAX_FILES} files"
+    );
+    let mut text = message.trim_end().to_string();
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str("Attached files:");
+    for file in files {
+        anyhow::ensure!(file.is_file(), "{} is not a file", file.display());
+        text.push('\n');
+        text.push_str(&file_word(file)?);
+    }
+    Ok(text)
+}
+
 /// `chat NAME|N 'msg'` — a follow-up into the run's own child session.
 /// On a live run it queues (lands between turns); on a finished run the
 /// supervisor revives the child session — exactly how opencode resumes a
 /// subagent session and how Claude Code messages a background task.
 /// Raw `gray -p` workers have no supervisor: there is nothing to queue
 /// into, so chat says so instead of steering into the void.
-pub(crate) fn chat(target: &str, message: Vec<String>, sid: Option<&str>) -> Result<Value> {
+pub(crate) fn chat(
+    target: &str,
+    message: Vec<String>,
+    files: &[PathBuf],
+    sid: Option<&str>,
+) -> Result<Value> {
+    let text = with_files(&message.join(" "), files)?;
     let entries = menu_order(collect_entries(true, false)?);
     let entry = resolve_entry(&entries, target).map(|e| {
         (
@@ -873,14 +935,14 @@ pub(crate) fn chat(target: &str, message: Vec<String>, sid: Option<&str>) -> Res
         )
     });
     let steer = |rid: &str| {
-        let mut args = json!({"run_id": rid, "message": message.join(" ")});
+        let mut args = json!({"run_id": rid, "message": text});
         if let Some(id) = sid.filter(|s| !s.is_empty()) {
             args["session"] = json!({"id": id});
         }
         backend("steer", args, None, None)
     };
     if let Some((rid, name, status, session, managed)) = entry {
-        if message.is_empty() {
+        if message.is_empty() && files.is_empty() {
             return Ok(open_card(&name, &status, &session, managed));
         }
         if !managed {
@@ -895,7 +957,7 @@ pub(crate) fn chat(target: &str, message: Vec<String>, sid: Option<&str>) -> Res
         }
         return steer(&rid);
     }
-    if message.is_empty() {
+    if message.is_empty() && files.is_empty() {
         anyhow::bail!("steer needs a target and a message — steer NAME 'follow-up'");
     }
     steer(target)
@@ -1701,7 +1763,14 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             args["session"] = owner;
             backend("run", args, None, None)
         }
-        Action::Steer { run_id, message } => chat(&menu_target(&run_id), message, None),
+        Action::Steer {
+            run_id,
+            message,
+            attach,
+        } => {
+            let cwd = session.and_then(|s| s["cwd"].as_str()).unwrap_or("");
+            chat(&menu_target(&run_id), message, &rooted(cwd, attach)?, None)
+        }
         Action::Entries { all } => entries_json(all),
         Action::Menu => menu(),
         Action::Open { target } => open(&target),

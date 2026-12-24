@@ -11,7 +11,7 @@ gray subagents run --name NAME [--model PROVIDER/MODEL]
     [--isolation worktree] [--cwd REPO] [--max-phases N] 'task'
 gray subagents status [ID]
 gray subagents view [ID] [--lines N]
-gray subagents steer ID 'follow-up'
+gray subagents steer ID [--attach PATH]... 'follow-up'
 gray subagents stop ID
 gray subagents settings [--model PROVIDER/MODEL] [--effort LEVEL]
     [--context CTX] [--max-running N]
