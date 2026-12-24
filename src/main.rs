@@ -13,6 +13,7 @@ mod narrow;
 #[path = "mods/narrow_lib.rs"]
 pub mod narrow_lib;
 mod panel;
+mod runs;
 use std::{
     io::{self, BufRead, Write},
     path::PathBuf,
@@ -510,15 +511,7 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs_f64();
-        let mut jobs = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let job: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            jobs.push(job);
-        }
+        let mut jobs = runs::rows(&dir)?;
         jobs.sort_by(|a, b| {
             a["created"]
                 .as_f64()
@@ -1448,20 +1441,7 @@ fn managed_pids() -> std::collections::HashSet<u64> {
     let Ok(dir) = home().map(|h| h.join("subagents/runs")) else {
         return out;
     };
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in read.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(job) = serde_json::from_slice::<Value>(&raw) else {
-            continue;
-        };
+    for job in runs::rows(&dir).unwrap_or_default() {
         let Some(pid) = job["child_pid"].as_u64() else {
             continue;
         };
