@@ -94,6 +94,9 @@ enum Action {
         /// Include runs from every session, not just this one.
         #[arg(long)]
         all: bool,
+        /// Leave out runs that have finished.
+        #[arg(long)]
+        running: bool,
     },
     #[command(hide = true)]
     Menu,
@@ -1638,8 +1641,16 @@ const USAGE_DETAIL: &str = include_str!("../AGENTS.md");
 
 /// JSON rows for the host's agents panel: the same entries the text menu
 /// numbers, plus the session/target fields its actions need.
-fn entries_json(all: bool) -> Result<Value> {
-    let entries = menu_order(collect_entries(true, all)?);
+fn entries_json(all: bool, running: bool) -> Result<Value> {
+    let mut entries = menu_order(collect_entries(true, all)?);
+    if running {
+        entries.retain(|e| {
+            matches!(
+                e.status.as_str(),
+                "running" | "stopping" | "waiting" | "queued"
+            )
+        });
+    }
     let rows: Vec<Value> = entries
         .iter()
         .enumerate()
@@ -1751,7 +1762,7 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             let cwd = session.and_then(|s| s["cwd"].as_str()).unwrap_or("");
             chat(&menu_target(&run_id), message, &rooted(cwd, attach)?, None)
         }
-        Action::Entries { all } => entries_json(all),
+        Action::Entries { all, running } => entries_json(all, running),
         Action::Menu => menu(),
         Action::Open { target } => open(&target),
         Action::Status {
