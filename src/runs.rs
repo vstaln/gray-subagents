@@ -7,11 +7,14 @@ use std::time::UNIX_EPOCH;
 const VERSION: &str = "gray-subagent-runs 1";
 const WORTH_SAVING: usize = 16;
 const STALE_SECS: u64 = 300;
-const KEEP: [&str; 17] = [
+const KEEP: [&str; 20] = [
     "status",
     "child_pid",
     "child_birth",
     "session_id",
+    "supervisor_pid",
+    "supervisor_birth",
+    "noticed",
     "cwd",
     "created",
     "finished",
@@ -31,7 +34,7 @@ const KEEP: [&str; 17] = [
 /// by file time and size, because parsing thousands of old records again on
 /// each refresh took most of a second.
 pub(crate) fn rows(dir: &Path) -> Result<Vec<Value>> {
-    let index = dir.with_file_name("runs-index");
+    let index = dir.with_file_name("runs-index-2");
     let text = std::fs::read_to_string(&index).unwrap_or_default();
     let mut lines = text.lines();
     let mut known = HashMap::new();
