@@ -2179,13 +2179,15 @@ def completion_notices(cwd, sid="", with_roster=True, runs=None):
     return out
 
 
-def adopt_runs(source, sid):
-    if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s or "") for s in (source, sid)) or source == sid:
+def adopt_runs(source, sid, before_ms):
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s or "") for s in (source, sid)) or source == sid \
+            or not isinstance(before_ms, (int, float)):
         return {"done": True, "adopted": 0}
     with registry():
         adopted = 0
         for job in all_jobs():
-            if job.get("session_id") != source or (job["status"] not in LIVE and job.get("noticed")):
+            if job.get("session_id") != source or (job["status"] not in LIVE and job.get("noticed")) \
+                    or job.get("created", 0) * 1000 >= before_ms:
                 continue
             job["session_id"] = sid
             write_job(job)
@@ -2194,14 +2196,15 @@ def adopt_runs(source, sid):
         old_inbox = home() / "cron" / "inbox" / source
         for path in sorted(old_inbox.glob("*.json")) if old_inbox.is_dir() else []:
             try:
-                name = json.loads(path.read_text(encoding="utf-8")).get("name") or ""
-                if not name.startswith("subagent/"):
+                report = json.loads(path.read_text(encoding="utf-8"))
+                started_ms = int(path.name.split("-")[0]) - report.get("elapsed_ms", 0)
+                if not (report.get("name") or "").startswith("subagent/") or started_ms >= before_ms:
                     continue
                 inbox = home() / "cron" / "inbox" / sid
                 inbox.mkdir(parents=True, exist_ok=True)
                 os.replace(path, inbox / path.name)
                 adopted += 1
-            except (OSError, ValueError, AttributeError):
+            except (OSError, ValueError, AttributeError, TypeError):
                 continue
     return {"done": True, "adopted": adopted}
 

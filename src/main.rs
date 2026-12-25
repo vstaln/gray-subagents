@@ -317,7 +317,7 @@ pub(crate) fn backend(
         "elif action=='view': result=ns['view_transcript'](args.get('run_id'),args.get('lines'))\n",
         "elif action=='stop': result=ns['stop_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('global')))\n",
         "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'],(args.get('session') or {}).get('id',''))\n",
-        "elif action=='adopt': result=ns['adopt_runs'](args['source'],args['session']['id'])\n",
+        "elif action=='adopt': result=ns['adopt_runs'](args['source'],args['session']['id'],args.get('before_ms'))\n",
         "elif action=='context': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),True,args.get('runs'))}\n",
         "elif action=='notices': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),False,args.get('runs'))}\n",
         "print(json.dumps(result))\n"
@@ -1845,7 +1845,7 @@ fn present(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
-fn continued_from(sid: &str) -> Option<String> {
+fn continued_from(sid: &str) -> Option<(String, u64)> {
     let path = home().ok()?.join("sessions").join(format!("{sid}.jsonl"));
     let file = io::BufReader::new(std::fs::File::open(path).ok()?);
     let first = file
@@ -1867,16 +1867,16 @@ fn continued_from(sid: &str) -> Option<String> {
                 .1
         }
     };
-    Some(source.to_string())
+    Some((source.to_string(), first["timestamp"].as_u64()?))
 }
 
 fn adopt_continued_runs(sid: &str) -> bool {
-    let Some(source) = continued_from(sid) else {
+    let Some((source, before_ms)) = continued_from(sid) else {
         return true;
     };
     backend(
         "adopt",
-        json!({"source": source, "session": {"id": sid}}),
+        json!({"source": source, "before_ms": before_ms, "session": {"id": sid}}),
         None,
         None,
     )
