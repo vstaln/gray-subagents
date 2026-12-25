@@ -2183,8 +2183,6 @@ def adopt_runs(source, sid):
     if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s or "") for s in (source, sid)) or source == sid:
         return {"done": True, "adopted": 0}
     with registry():
-        if session_live(source):
-            return {"done": False, "adopted": 0}
         adopted = 0
         for job in all_jobs():
             if job.get("session_id") != source or (job["status"] not in LIVE and job.get("noticed")):
