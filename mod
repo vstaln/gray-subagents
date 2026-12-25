@@ -179,6 +179,8 @@ MANIFEST = {
 # signalling a reused PID. A detached supervisor owns each child and its pipes.
 # ---------------------------------------------------------------------------
 OUTPUT_LIMIT = 256 * 1024
+IDLE_WAIT = 0.2
+REREAD_SECS = 5
 CONTENT_LIMIT = 40000
 ACTIVE = {"running", "stopping", "waiting"}
 QUEUED = "queued"  # admitted over the running cap; holds no slot until one frees
@@ -549,6 +551,14 @@ def read_job(rid):
     if not isinstance(job, dict) or job.get("run_id") != rid:
         raise ValueError(f"invalid job record {rid}")
     return job
+
+
+def job_stamp(rid):
+    try:
+        found = job_path(rid).stat()
+    except OSError:
+        return None
+    return found.st_ino, found.st_mtime_ns, found.st_size
 
 
 def write_job(job):
@@ -2594,7 +2604,8 @@ def run_phase(rid, prompt, resume_sid, job):
 
         threading.Thread(target=read_output, daemon=True).start()
         stdout_eof = False
-        while True:
+
+        def sync():
             with registry():
                 job = read_job(rid)
                 stopping = job["status"] == "stopping"
@@ -2618,9 +2629,10 @@ def run_phase(rid, prompt, resume_sid, job):
                     if job["status"] != "waiting":
                         job["status"] = "waiting"
                         log_event(rid, "waiting", resume_at=quota_reset)
+                        changed = True
                     if job.get("quota_reset") != quota_reset:
                         job["quota_reset"] = quota_reset
-                    changed = True
+                        changed = True
                 elif not quota_reset and job["status"] == "waiting":
                     job["status"] = "running"
                     job["quota_reset"] = None
@@ -2642,6 +2654,14 @@ def run_phase(rid, prompt, resume_sid, job):
                         log_event(rid, "steer_delivered", message=dig(message))
                 if changed:
                     write_job(job)
+            return stopping
+
+        heard, seen, reread_at = True, None, 0.0
+        while True:
+            stopping, stamp = False, job_stamp(rid)
+            if heard or stamp is None or stamp != seen or time.monotonic() >= reread_at:
+                stopping = sync()
+                seen, reread_at = stamp, time.monotonic() + REREAD_SECS
             if stopping:
                 # The run reads as stopped only once its tree is gone: TERM,
                 # then KILL after STOP_GRACE. A survivor is named, not hidden.
@@ -2659,9 +2679,10 @@ def run_phase(rid, prompt, resume_sid, job):
                 status, error = "timeout", f"timed out after {timeout:g}s; side effects may already have occurred"
                 break
             try:
-                chunk = output.get(timeout=.05)
+                chunk = output.get(timeout=.05 if stdout_eof else IDLE_WAIT)
             except queue.Empty:
                 chunk = None
+            heard = chunk is not None
             if chunk is eof:
                 stdout_eof = True
             elif chunk is not None:
