@@ -2130,7 +2130,7 @@ def roster(sid, jobs):
             " name=\u2026 instead of spawning a new one):\n" + "\n".join(r[1] for r in rows))
 
 
-def completion_notices(cwd, sid="", with_roster=True):
+def completion_notices(cwd, sid="", with_roster=True, runs=None):
     if os.environ.get("GRAY_SUBAGENTS_ACTIVE"):
         return ""
     # CLI callers carry no session arg: the spawning session's own runs
@@ -2139,7 +2139,9 @@ def completion_notices(cwd, sid="", with_roster=True):
     cwd = str(Path(cwd or os.getcwd()).resolve())
     lines, size = [], 0
     with registry():
-        jobs = all_jobs()
+        jobs = all_jobs() if runs is None else sorted(
+            (read_job(rid) for rid in runs if job_path(rid).is_file()),
+            key=lambda job: job["created"], reverse=True)
         sweep(jobs)
         for job in reversed(jobs):
             # A finished run reports back to the session that spawned it.
