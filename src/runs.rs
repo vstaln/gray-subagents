@@ -54,7 +54,9 @@ pub(crate) fn rows(dir: &Path) -> Result<Vec<Value>> {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let meta = entry.metadata()?;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
         let time = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
         let name = entry.file_name();
         let key = format!("{}:{time}:{}", name.to_string_lossy(), meta.len());
@@ -66,7 +68,12 @@ pub(crate) fn rows(dir: &Path) -> Result<Vec<Value>> {
             out.push(job);
             continue;
         }
-        let job: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let Some(job) = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        else {
+            continue;
+        };
         let status = job["status"].as_str().unwrap_or("lost");
         let row = slim(&job);
         if !matches!(status, "running" | "stopping" | "waiting" | "queued") {
