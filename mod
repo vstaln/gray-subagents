@@ -584,8 +584,11 @@ def write_job(job):
 
 
 def all_jobs():
-    return sorted((read_job(p.stem) for p in runs_dir().glob("*.json")),
-                  key=lambda job: job["created"], reverse=True)
+    jobs = []
+    for path in runs_dir().glob("*.json"):
+        with contextlib.suppress(OSError, ValueError):
+            jobs.append(read_job(path.stem))
+    return sorted(jobs, key=lambda job: job["created"], reverse=True)
 
 
 def identity(pid):
@@ -1826,7 +1829,7 @@ def gc_worktrees():
     except OSError:
         orphans = []
     for d in orphans:
-        if str(d.resolve()) in claimed_dirs:
+        if str(d.resolve()) in claimed_dirs or (runs_dir() / f"{d.name}.json").exists():
             continue
         try:
             # A spawn creates the tree before its run record lands — a dir
