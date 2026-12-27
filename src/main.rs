@@ -1423,7 +1423,7 @@ fn foreign_scan(managed: &std::collections::HashSet<u64>, scoped: bool) -> Vec<F
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "?".into());
-        let session = own_session_of_pid(pid).or_else(|| env_value(pid, "GRAY_SESSION_ID"));
+        let session = own_session_of_pid(pid);
         let name = env_value(pid, "GRAY_AGENT_NAME")
             .or_else(|| session.clone())
             .unwrap_or_else(|| format!("worker-{pid}"));
@@ -1461,7 +1461,6 @@ fn foreign_scan(managed: &std::collections::HashSet<u64>, scoped: bool) -> Vec<F
         let session = row["session"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .or_else(|| row["owner"].as_str().filter(|s| !s.is_empty()))
             .map(str::to_string);
         let elapsed = row["started"]
             .as_f64()
