@@ -375,7 +375,10 @@ pub(crate) fn backend(
         cmd.env("GRAY_SUBAGENTS_MAX_RUNNING", cap.to_string());
     }
     if let Some(model) = model.or(cfg["model"].as_str()) {
-        cmd.env("GRAY_MODEL", model);
+        cmd.env("GRAY_MODEL", model)
+            .env("GRAY_SUBAGENTS_MODEL_CHOSEN", "1");
+    } else {
+        cmd.env_remove("GRAY_SUBAGENTS_MODEL_CHOSEN");
     }
     if let Some(effort) = effort.or(cfg["effort"].as_str()) {
         cmd.env("GRAY_THINKING_EFFORT", effort);

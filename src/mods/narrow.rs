@@ -245,7 +245,7 @@ fn plan(
 // run: spawn a detached `gray -p` child under the resolved grant
 // ---------------------------------------------------------------------------
 
-fn gray_binary() -> String {
+pub(crate) fn gray_binary() -> String {
     std::env::var("GRAY_SUBAGENTS_BIN")
         .or_else(|_| std::env::var("GRAY_BIN"))
         .unwrap_or_else(|_| "gray".to_string())
@@ -320,6 +320,14 @@ fn spawn_child(
             for (k, v) in &route.env {
                 cmd.env(k, v);
             }
+        }
+        if let Some(provider) = &route.provider {
+            cmd.args(["--provider", provider])
+                .env_remove("GRAY_BASE_URL")
+                .env_remove("GRAY_API_KEY")
+                .env("GRAY_PROVIDER_ID", "")
+                .env("GRAY_AUTH_REF", "")
+                .env("GRAY_CREDENTIAL_SOURCE", "");
         }
         cmd.env("GRAY_MODEL", &route.model);
     }

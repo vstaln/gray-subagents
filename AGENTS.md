@@ -22,7 +22,8 @@ gray subagents settings [--model PROVIDER/MODEL] [--effort LEVEL]
   `gray subagents settings` (`context` becomes the child's GRAY_COMPACT_AT; above 200k a
   Claude model uses its `[1m]` route — Haiku bills 5x past 100k).
 - `--model` takes `PLUGIN:AUTH/MODEL`, e.g.
-  `claude-sub:claude-login/claude-opus-5-5`.
+  `claude-sub:claude-login/claude-opus-5-5`, or any connected provider's id or
+  name, e.g. `neon/gpt-6-3-astra`. A provider that is not connected is refused.
 - `--tools` narrows the child's grant via gray-narrow — a child can never
   exceed its parent's set.
 - ID accepts a name, unique hex prefix, a menu number from

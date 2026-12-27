@@ -1202,6 +1202,8 @@ def configured_listing_key():
     env_pid = os.environ.get("GRAY_PROVIDER_ID", "").strip()
     if ":" in env_pid:
         return "plugin:" + env_pid
+    if "GRAY_PROVIDER_ID" in os.environ and os.environ.get("GRAY_BASE_URL", "").strip():
+        return os.environ["GRAY_BASE_URL"].strip().rstrip("/")
     config = read_json_file(home() / "config.json")
     if isinstance(config, dict):
         pid = config.get("provider_id")
@@ -1253,7 +1255,45 @@ def keyed_builtin_provider(head):
     return None
 
 
-def resolve_route(value, context=None):
+def connected_providers():
+    """[(id, name, {lowercased id: id})] for each connected provider that is
+    not a plugin, as `gray --dump-models` lists them; [] when it cannot say."""
+    binary = shutil.which(os.environ.get("GRAY_SUBAGENTS_BIN") or "gray")
+    if not binary:
+        return []
+    try:
+        out = subprocess.run([binary, "--dump-models"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        rows = json.loads(out.stdout)["providers"]
+        return [(p["id"], p.get("name") or p["id"],
+                 {m["id"].lower(): m["id"] for m in p.get("models") or []})
+                for p in rows if p.get("connected") and p.get("kind") != "plugin"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError,
+            subprocess.SubprocessError):
+        return []
+
+
+def named_provider(spec, providers):
+    """'<provider id or name>/<model>' -> (id, name, model), else None. Ids may
+    hold '/' themselves, so the longest match wins."""
+    low, best = spec.lower(), None
+    for pid, name, _ in providers:
+        for tag in (pid, name, norm_tag(name)):
+            if low.startswith(tag.lower() + "/") and (best is None or len(tag) > best[0]):
+                best = (len(tag), pid, name)
+    return (best[1], best[2], spec[best[0] + 1:].strip()) if best else None
+
+
+def listing_provider(spec, want, providers):
+    """The one connected provider listing `want` -> (id, name, model), else None."""
+    hits = [(pid, name, ids[want]) for pid, name, ids in providers if want in ids]
+    if len(hits) > 1:
+        raise ValueError(f"model '{spec}' is ambiguous across providers — give provider/model: "
+                         + ", ".join(f"{pid}/{mid}" for pid, _, mid in hits))
+    return hits[0] if hits else None
+
+
+def resolve_route(value, context=None, chosen=True):
     """A model spec → (child_model, provider_env, label) for one spawn.
 
     'provider/model' whose head names an enabled plugin provider launches the
@@ -1262,7 +1302,11 @@ def resolve_route(value, context=None):
     when its id lives in exactly one plugin provider's catalog and not the
     parent's own — several provider hits are an error listing provider/model
     choices. A context ceiling over 200k swaps a Claude id for its [1m] route
-    when the catalog knows one. label is 'Provider name · id' for the spawn
+    when the catalog knows one. Other connected providers (API keys, custom
+    endpoints) launch through --provider, the fourth value; a named provider
+    that is not connected is an error, never a silent fall back to the
+    parent's. `chosen` is False for a model merely inherited from the parent,
+    which stays on the parent's provider. label is 'Provider name · id' for the spawn
     result."""
     spec = clean_model(value)
     if spec is None:
@@ -1270,7 +1314,7 @@ def resolve_route(value, context=None):
     prov, auth = None, ""
     if "/" in spec:
         head, _, tail = spec.partition("/")
-        builtin = keyed_builtin_provider(head) if ":" not in head else None
+        builtin = keyed_builtin_provider(head)
         hit = find_provider(head, tail) if builtin is None else None
         if hit is not None and ":" not in head:
             prov_hit, _ = hit
@@ -1298,11 +1342,19 @@ def resolve_route(value, context=None):
                     f"model spec '{spec}' names provider '{head}' but no model id")
             auth = auth or (prov["auth"][0] if prov["auth"] else "")
         else:
-            model = resolve_model(spec)
             catalogs = provider_catalog_ids()
-            want = model.lower()
             own = configured_listing_key()
-            if not (own and want in catalogs.get(own, {})):
+            own_ids = catalogs.get(own, {}) if own else {}
+            others = connected_providers() if chosen and spec.lower() not in own_ids else []
+            named = named_provider(spec, others)
+            if named is not None:
+                pid, name, model = named
+                if not model:
+                    raise ValueError(f"model spec '{spec}' names provider '{name}' but no model id")
+                return model, {}, f"{name} · {model}", pid
+            model = resolve_model(spec)
+            want = model.lower()
+            if want not in own_ids:
                 hits = [(p, catalogs[f"plugin:{p['key']}:{p['id']}"][want])
                         for p in plugin_providers()
                         if plugin_has_auth(p)
@@ -1314,6 +1366,16 @@ def resolve_route(value, context=None):
                     choices = ", ".join(f"{p['id']}/{s}" for p, s in hits)
                     raise ValueError(f"model '{spec}' is ambiguous across providers — "
                                      f"give provider/model: {choices}")
+                else:
+                    listed = listing_provider(spec, want, others)
+                    if listed is not None:
+                        pid, name, model = listed
+                        return model, {}, f"{name} · {model}", pid
+                    if others and own_ids:
+                        known = [p["key"] for p in plugin_providers() if plugin_has_auth(p)]
+                        raise ValueError(
+                            f"no connected provider matches '{spec}' — connected: "
+                            + ", ".join(known + [pid for pid, _, _ in others]))
     else:
         catalogs = provider_catalog_ids()
         base = tier_base(spec.lower())
@@ -1342,6 +1404,11 @@ def resolve_route(value, context=None):
                 choices = ", ".join(f"{p['id']}/{s}" for p, s in hits)
                 raise ValueError(f"model '{spec}' is ambiguous across providers — "
                                  f"give provider/model: {choices}")
+            elif chosen and not (own and base in catalogs.get(own, {})):
+                listed = listing_provider(spec, want, connected_providers())
+                if listed is not None:
+                    pid, name, model = listed
+                    return model, {}, f"{name} · {model}", pid
     model = ctx_route(model, context)
     if prov is None:
         return model, {}, None, None
@@ -1899,7 +1966,9 @@ def spawn_jobs(args, session):
         # unsplit and was sent to the parent's provider as a model id (404).
         model, provider_env, provider_label, provider_arg = resolve_route(
             first_set(item.get("model"), args.get("model"),
-                      os.environ.get("GRAY_MODEL") or None), context)
+                      os.environ.get("GRAY_MODEL") or None), context,
+            chosen=bool(first_set(item.get("model"), args.get("model"),
+                                  os.environ.get("GRAY_SUBAGENTS_MODEL_CHOSEN") or None)))
         if not provider_env and not provider_arg:
             provider_env = {k: os.environ[k] for k in
                             ("GRAY_PROVIDER_ID", "GRAY_AUTH_REF", "GRAY_BASE_URL", "GRAY_MODEL")

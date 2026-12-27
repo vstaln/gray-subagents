@@ -605,6 +605,87 @@ pub(crate) struct Route {
     pub model: String,
     pub env: Vec<(String, String)>,
     pub label: String,
+    /// `gray --provider` id for a connected provider that is not a plugin.
+    pub provider: Option<String>,
+}
+
+struct Connected {
+    id: String,
+    name: String,
+    models: BTreeMap<String, String>,
+}
+
+impl Connected {
+    fn route(&self, model: &str) -> Route {
+        Route {
+            model: model.to_string(),
+            env: Vec::new(),
+            label: format!("{} · {model}", self.name),
+            provider: Some(self.id.clone()),
+        }
+    }
+}
+
+/// Twin of the supervisor's `connected_providers()`.
+fn connected_providers(home: &Path) -> Vec<Connected> {
+    let Ok(out) = std::process::Command::new(crate::narrow::gray_binary())
+        .arg("--dump-models")
+        .env("GRAY_HOME", home)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let dump: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    dump["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["connected"] == true && p["kind"] != "plugin")
+        .filter_map(|p| {
+            let id = p["id"].as_str()?;
+            Some(Connected {
+                id: id.to_string(),
+                name: p["name"].as_str().unwrap_or(id).to_string(),
+                models: p["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["id"].as_str())
+                    .map(|m| (m.to_lowercase(), m.to_string()))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+fn named_provider<'a>(spec: &'a str, others: &'a [Connected]) -> Option<(&'a Connected, &'a str)> {
+    others
+        .iter()
+        .flat_map(|p| [p.id.clone(), p.name.clone(), norm_tag(&p.name)].map(|tag| (p, tag)))
+        .filter(|(_, tag)| {
+            spec.get(..tag.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(tag))
+                && spec[tag.len()..].starts_with('/')
+        })
+        .max_by_key(|(_, tag)| tag.len())
+        .map(|(p, tag)| (p, spec[tag.len() + 1..].trim()))
+}
+
+fn listing_provider(spec: &str, want: &str, others: &[Connected]) -> Result<Option<Route>> {
+    let hits: Vec<(&Connected, &String)> = others
+        .iter()
+        .filter_map(|p| p.models.get(want).map(|m| (p, m)))
+        .collect();
+    if hits.len() > 1 {
+        let choices: Vec<String> = hits.iter().map(|(p, m)| format!("{}/{m}", p.id)).collect();
+        bail!(
+            "model '{spec}' is ambiguous across providers — give provider/model: {}",
+            choices.join(", ")
+        );
+    }
+    Ok(hits.first().map(|(p, m)| p.route(m)))
 }
 
 fn provider_env(prov: &PluginProvider, auth: &str) -> Vec<(String, String)> {
@@ -684,14 +765,30 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
                     model: tail.to_string(),
                     env: provider_env(prov, &auth),
                     label: format!("{} · {tail}", prov.name),
+                    provider: None,
                 });
             }
         }
-        let resolved = resolve_model(spec, home)?;
         let catalogs = provider_catalog_ids(home);
+        let own_ids = configured_listing_key(home)
+            .and_then(|own| catalogs.get(&own).cloned())
+            .unwrap_or_default();
+        let others = if own_ids.contains_key(&spec.to_lowercase()) {
+            Vec::new()
+        } else {
+            connected_providers(home)
+        };
+        if let Some((p, model)) = named_provider(spec, &others) {
+            ensure!(
+                !model.is_empty(),
+                "model spec '{spec}' names provider '{}' but no model id",
+                p.name
+            );
+            return Ok(p.route(model));
+        }
+        let resolved = resolve_model(spec, home)?;
         let want = resolved.to_lowercase();
-        let in_own = configured_listing_key(home)
-            .is_some_and(|own| catalogs.get(&own).is_some_and(|t| t.contains_key(&want)));
+        let in_own = own_ids.contains_key(&want);
         if !in_own {
             let hits: Vec<(&PluginProvider, String)> = provs
                 .iter()
@@ -710,6 +807,7 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
                     model: spelled.clone(),
                     env: provider_env(prov, &auth),
                     label: format!("{} · {spelled}", prov.name),
+                    provider: None,
                 });
             }
             if hits.len() > 1 {
@@ -722,11 +820,27 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
                     "model '{spec}' is ambiguous across providers — give provider/model: {choices}"
                 );
             }
+            if let Some(route) = listing_provider(spec, &want, &others)? {
+                return Ok(route);
+            }
+            if !others.is_empty() && !own_ids.is_empty() {
+                let known: Vec<&str> = provs
+                    .iter()
+                    .filter(|p| plugin_has_auth(home, p))
+                    .map(|p| p.key.as_str())
+                    .chain(others.iter().map(|p| p.id.as_str()))
+                    .collect();
+                bail!(
+                    "no connected provider matches '{spec}' — connected: {}",
+                    known.join(", ")
+                );
+            }
         }
         return Ok(Route {
             model: resolved,
             env: Vec::new(),
             label: String::new(),
+            provider: None,
         });
     }
     let catalogs = provider_catalog_ids(home);
@@ -746,6 +860,7 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
             model: resolved,
             env: Vec::new(),
             label: String::new(),
+            provider: None,
         });
     }
     let provs = plugin_providers(home);
@@ -780,17 +895,28 @@ pub(crate) fn resolve_route(value: &str, home: &Path) -> Result<Route> {
             .map(|(p, _)| (p, resolved.clone()))
             .collect();
     }
+    if hits.is_empty()
+        && !configured_listing_key(home).is_some_and(|own| {
+            tier_base(&want)
+                .is_some_and(|base| catalogs.get(&own).is_some_and(|t| t.contains_key(base)))
+        })
+        && let Some(route) = listing_provider(spec, &want, &connected_providers(home))?
+    {
+        return Ok(route);
+    }
     match hits.len() {
         0 => Ok(Route {
             model: resolved,
             env: Vec::new(),
             label: String::new(),
+            provider: None,
         }),
         1 => {
             let (prov, spelled) = hits.into_iter().next().unwrap();
             let auth = prov.auth.first().cloned().unwrap_or_default();
             Ok(Route {
                 label: format!("{} · {spelled}", prov.name),
+                provider: None,
                 env: provider_env(prov, &auth),
                 model: spelled,
             })
