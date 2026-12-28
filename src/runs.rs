@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-const VERSION: &str = "gray-subagent-runs 1";
+const VERSION: &str = "gray-subagent-runs 2";
 const WORTH_SAVING: usize = 16;
 const STALE_SECS: u64 = 300;
-const KEEP: [&str; 19] = [
+const KEEP: [&str; 22] = [
     "status",
     "child_pid",
     "child_birth",
@@ -27,6 +27,9 @@ const KEEP: [&str; 19] = [
     "context",
     "host",
     "place",
+    "provider_arg",
+    "parent_run",
+    "team",
 ];
 
 /// What the lists show of every run. Finished runs come from an index keyed
@@ -91,6 +94,11 @@ fn slim(job: &Value) -> Value {
         if let Some(value) = job.get(key).filter(|v| !v.is_null()) {
             row.insert(key.into(), value.clone());
         }
+    }
+    if job["provider_arg"].as_str().is_none_or(str::is_empty)
+        && let Some(id) = job["provider_env"]["GRAY_PROVIDER_ID"].as_str()
+    {
+        row.insert("provider_arg".into(), id.into());
     }
     let cut = |text: &str, chars: usize| Value::String(text.chars().take(chars).collect());
     if let Some(task) = job["task"].as_str() {

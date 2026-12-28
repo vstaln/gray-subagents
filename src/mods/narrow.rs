@@ -306,7 +306,8 @@ fn spawn_child(
     }
     // Matches gray-subagents' child env: marks the session auxiliary and the
     // run detached; GRAY_SUBAGENTS_ACTIVE keeps its own recursion guard working.
-    cmd.env("GRAY_SUBAGENTS_ACTIVE", "1")
+    cmd.env_remove("GRAY_SUBAGENTS_RUN")
+        .env("GRAY_SUBAGENTS_ACTIVE", "1")
         .env("GRAY_SESSION_ORIGIN", "subagent")
         .env("GRAY_AGENT_NAME", name)
         .env("NO_COLOR", "1")

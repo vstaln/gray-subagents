@@ -12,6 +12,7 @@ gray subagents run --name NAME [--model PROVIDER/MODEL]
 gray subagents status [ID]
 gray subagents view [ID] [--lines N]
 gray subagents steer ID [--attach PATH]... 'follow-up'
+gray subagents set ID [--model PROVIDER/MODEL] [--effort LEVEL]
 gray subagents stop ID
 gray subagents places [add|remove|default|check|up|down] ...
 gray subagents settings [--model PROVIDER/MODEL] [--effort LEVEL]
@@ -49,7 +50,15 @@ gray subagents settings [--model PROVIDER/MODEL] [--effort LEVEL]
   pays for: a run sent there starts it, and only `places down NAME` stops it.
 - No time cap unless `timeout` (seconds) is passed to the subagent tool or
   GRAY_SUBAGENTS_TIMEOUT_SECS is set; a timed-out run reports partial output
-  and stays steerable. Children cannot spawn subagents.
+  and stays steerable.
+- A subagent can start its own with `subagent_spawn`, up to three levels deep
+  and 24 live runs per chat. Its run stays open until they finish, and their
+  reports arrive in it as messages. Stopping a run stops the ones it started.
+  A run on another computer cannot start subagents.
+- Subagents of one chat work as a team: each sees the others' names and tasks
+  and messages any of them with `subagent_message`; `parent` reaches whoever
+  started it. The message arrives headed `↳ from NAME`.
+- `set` changes a run's model or effort from its next turn.
 - `steer` (and `subagent_message`) on a running run writes the message into
   the live child's stdin: it lands at the child's next model step, not at
   turn end. Only a message no turn consumed is run as its own phase.

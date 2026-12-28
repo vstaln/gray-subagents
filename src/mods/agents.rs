@@ -1,6 +1,6 @@
 //! Folded-in subagent tool surface: prime-agent-style tools over the
 //! subagent supervisor (mechanics port — no prime code). The supervisor
-//! itself enforces depth-1 (`GRAY_SUBAGENTS_ACTIVE`) and the running cap
+//! itself enforces the depth and team limits and the running cap
 //! (`max_running` setting); this layer adds the model-facing tool surface
 //! prime's `spawn/collect/send/delete/progress_note` map to, plus the
 //! session notes. No duplicate registry —
@@ -20,7 +20,6 @@ use crate::{
 };
 
 const COLLECT_MAX_WAIT_MS: u64 = 120_000;
-const DEPTH_MSG: &str = "subagent_spawn is unavailable inside a subagent run — children cannot spawn children (depth-1 only)";
 
 fn sanitize(s: &str) -> String {
     s.chars()
@@ -122,9 +121,6 @@ fn job_record(rid: &str) -> Option<Value> {
 /// `prompt` (or `task`) is required; `tasks: [...]` fans out 1–8 in one
 /// admission (prime's batch spawn), each item taking name/model/etc.
 fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
-    if std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_some() {
-        return Err(DEPTH_MSG.into());
-    }
     let batch = args["tasks"].as_array();
     if batch.is_none() && args["prompt"].as_str().or(args["task"].as_str()).is_none() {
         return Err("subagent_spawn requires prompt".into());
@@ -436,7 +432,7 @@ pub fn manifest_tools() -> Value {
         {"name": "subagent_spawn", "direct": true,
          "label": "Subagent",
          "preview": "{name} · fan out {tasks|count} · {model|model} · {effort} · ctx {context}\n{prompt|full}{tasks.prompt|full}",
-         "description": "Admit a supervised subagent child (same supervisor as `gray subagents run`). Returns a handle immediately — never the child's answer; the child's report arrives as your next message on its own, so end your turn instead of polling. To give an idle named child more work, use subagent_message with its name instead of spawning again. Depth-1 only; cap: max_running setting (default 128) concurrent. `tasks` fans out 1–8 children in one admission.",
+         "description": "Admit a supervised subagent child (same supervisor as `gray subagents run`). Returns a handle immediately — never the child's answer; the child's report arrives as your next message on its own, so end your turn instead of polling. To give an idle named child more work, use subagent_message with its name instead of spawning again. A subagent can start its own, up to three levels deep; its run stays open until they finish. Cap: max_running setting (default 128) concurrent. `tasks` fans out 1–8 children in one admission.",
          "parameters": {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "the child's task prompt"},
             "tasks": {"description": "batch spawn: 1–8 items, each {prompt|task, name?, model?, effort?, context?, cwd?, host?, isolation?}"},
@@ -457,7 +453,7 @@ pub fn manifest_tools() -> Value {
         {"name": "subagent_message", "direct": true,
          "label": "Messaged",
          "preview": "{name}\n{message|full}",
-         "description": "Message a child: steers a running run, resumes a finished one's session (agent_message analogue). Prefer this over a new spawn when an idle named child already holds the context.",
+         "description": "Message a child: steers a running run, resumes a finished one's session (agent_message analogue). Prefer this over a new spawn when an idle named child already holds the context. Inside a subagent, name any teammate working for the same chat, or 'parent' for whoever started you.",
          "parameters": {"type": "object", "properties": {
             "name": {"type": "string"}, "message": {"type": "string"},
             "attachments": {"type": "array", "items": {"type": "string"}, "description": "paths of images or files to send along (max 8)"}},
