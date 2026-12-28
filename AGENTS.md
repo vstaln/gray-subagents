@@ -8,7 +8,7 @@ CLI below is the fallback for settings, inspection and steered follow-ups.
 ```
 gray subagents run --name NAME [--model PROVIDER/MODEL]
     [--effort LEVEL] [--context CTX] [--tools CAPS] [--approve CAPS]
-    [--isolation worktree] [--cwd REPO] [--max-phases N] 'task'
+    [--isolation worktree] [--cwd REPO] [--host HOST] [--max-phases N] 'task'
 gray subagents status [ID]
 gray subagents view [ID] [--lines N]
 gray subagents steer ID [--attach PATH]... 'follow-up'
@@ -37,6 +37,11 @@ gray subagents settings [--model PROVIDER/MODEL] [--effort LEVEL]
   once, or per item in `tasks`); both default to this session's cwd. A
   worktree over a non-repo base fails before the run starts instead of
   running in place.
+- `--host HOST` (ssh alias or user@host; `host` on `subagent_spawn`, once or
+  per item in `tasks`) runs the whole child on another computer with the
+  Gray, sign-ins and models there. `cwd` is then a folder there (default: its
+  home); isolation and attachments do not apply. A model that is not
+  available there fails and lists what is.
 - No time cap unless `timeout` (seconds) is passed to the subagent tool or
   GRAY_SUBAGENTS_TIMEOUT_SECS is set; a timed-out run reports partial output
   and stays steerable. Children cannot spawn subagents.

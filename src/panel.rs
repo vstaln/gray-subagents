@@ -1000,7 +1000,11 @@ impl Panel {
             return false;
         }
         if e.session.is_empty() {
-            self.status = Some("no resumable session".into());
+            self.status = Some(if e.host.is_empty() {
+                "no resumable session".into()
+            } else {
+                format!("its session is on {} — steer it here instead", e.host)
+            });
             return false;
         }
         let session = e.session.clone();

@@ -33,6 +33,7 @@ throttled sweep (GRAY_SUBAGENTS_GC_SECS, 30) re-checks kept trees, unclaimed
 worktrees/ dirs and merged sub/* refs on every status call.
 """
 import contextlib
+import difflib
 import hashlib
 import json
 import math
@@ -1034,7 +1035,7 @@ def first_set(*values):
     return None
 
 
-def resolve_model(value):
+def resolve_model(value, catalog=None):
     """Resolve a requested model against the cached catalog. A family word
     (letters only, e.g. haiku) picks the newest versioned id carrying it, ahead
     of any literal row of that name. Otherwise: exact id (case-insensitive),
@@ -1044,7 +1045,7 @@ def resolve_model(value):
     spec = clean_model(value)
     if spec is None:
         return None
-    catalog = model_catalog()
+    catalog = catalog or model_catalog()
     if not catalog["ids"]:
         return spec
     low = spec.lower()
@@ -1415,6 +1416,257 @@ def resolve_route(value, context=None, chosen=True):
     return model, provider_env_for(prov, auth), f"{prov['name']} · {model}", None
 
 
+SSH_OPTS = ("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+            "-o", "ControlMaster=no", "-o", "ClearAllForwardings=yes",
+            "-o", "RemoteCommand=none", "-o", "LogLevel=ERROR")
+HOST = re.compile(r"[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]{0,254}")
+HOST_BEAT = 15.0
+HOST_STOP_GRACE = 10.0
+HOST_ENV = ("GRAY_SUBAGENTS_ACTIVE", "GRAY_SESSION_ORIGIN", "GRAY_SUBAGENTS_DEPTH",
+            "GRAY_NO_RESUME", "GRAY_STDIN_STEER", "NO_COLOR", "TERM",
+            "GRAY_SHOW_REASONING", "GRAY_MODEL", "GRAY_THINKING_EFFORT",
+            "GRAY_COMPACT_AT", "GRAY_NARROW_GRANT", "GRAY_NARROW_DEPTH",
+            "GRAY_NARROW_MAX_DEPTH", "GRAY_NARROW_RUN")
+HOST_PATH = ('PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin"; '
+             "export PATH\n")
+HOST_FIND = HOST_PATH + "command -v gray >/dev/null 2>&1 || exit 127\n"
+HOST_RUN = HOST_PATH + r"""
+command -v gray >/dev/null 2>&1 || { printf '%s\n' "$no_gray"; exit 1; }
+case $cwd in "~") cwd=$HOME ;; "~/"*) cwd=$HOME/${cwd#??} ;; esac
+cd -- "$cwd" >/dev/null 2>&1 || { printf '%s\n' "$no_cwd"; exit 1; }
+if [ -n "$no_grant" ] && ! gray subagents manifest </dev/null 2>/dev/null | grep -q narrow_delegate; then
+    printf '%s\n' "$no_grant"; exit 1
+fi
+d=$(mktemp -d "${TMPDIR:-/tmp}/gray-subagent.XXXXXX") && mkfifo "$d/in" || exit 1
+trap 'rm -rf "$d"' EXIT
+tree() {
+    ps -A -o pid= -o ppid= | awk -v roots="$*" '{ k[$2] = k[$2] " " $1 }
+        END { n = split(roots, q, " ")
+              for (i = 1; i <= n; i++) { print q[i]; m = split(k[q[i]], a, " ")
+                                         for (j = 1; j <= m; j++) q[++n] = a[j] } }'
+}
+send() {
+    sig=$1; shift
+    for p; do kill -s "$sig" -- "-$p" || kill -s "$sig" "$p"; done 2>/dev/null
+}
+alive() { for p; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
+finish() {
+    : >"$d/ending"
+    pids=$(tree "$child")
+    send TERM $pids
+    n=0
+    while [ $n -lt 30 ] && alive $pids; do sleep 0.1; n=$((n + 1)); done
+    send KILL $(tree $pids)
+    : >"$d/ended"
+}
+new=setsid
+command -v setsid >/dev/null 2>&1 || { new=; set -m; }
+exec 3<&0
+$new env "$@" <"$d/in" 3<&- &
+child=$!
+exec 4>"$d/in"
+( trap '' PIPE
+  while IFS= read -r line; do
+      : >"$d/beat"
+      [ -z "$line" ] || printf '%s\n' "$line" >&4
+  done
+  finish ) <&3 >/dev/null 2>&1 &
+relay=$!
+( while sleep 90; do
+      [ -e "$d/beat" ] || { finish; exit; }
+      rm -f "$d/beat"
+  done ) </dev/null >/dev/null 2>&1 3<&- 4>&- &
+watch=$!
+exec 3<&- 4>&-
+wait "$child"
+code=$?
+while [ -e "$d/ending" ] && [ ! -e "$d/ended" ]; do sleep 0.1; done
+kill -s KILL -- "-$child" 2>/dev/null
+kill -s KILL $(tree "$relay" "$watch") 2>/dev/null
+exit "$code"
+"""
+
+
+def clean_host(value):
+    """An ssh alias or user@host; None and 'local' mean this computer."""
+    if value is None or value == "local":
+        return None
+    if not isinstance(value, str) or not HOST.fullmatch(value) or "@-" in value:
+        raise ValueError("host must be an ssh alias or user@host: no spaces, no leading '-'")
+    if not shutil.which("ssh"):
+        raise ValueError("host needs the ssh command, which is not installed here")
+    return value
+
+
+def clean_host_cwd(value):
+    if value is None:
+        return "~"
+    if not isinstance(value, str) or not value.strip() or re.search(r"[\0\r\n]", value):
+        raise ValueError("cwd must be a folder path on the host")
+    return value.strip()
+
+
+def sh_quote(text):
+    return "'" + str(text).replace("'", "'\"'\"'").replace("\\", "'\"\\\\\"'") + "'"
+
+
+def ssh_argv(host, script, *args):
+    words = ["exec", "sh", "-c", sh_quote(script), "gray-subagent", *map(sh_quote, args)]
+    return ["ssh", *SSH_OPTS, "--", host, " ".join(words)]
+
+
+def ssh_reason(text):
+    """What ssh said went wrong, without the address it may carry."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    reason = lines[-1].rsplit(": ", 1)[-1].rstrip(".") if lines else "the connection closed"
+    return re.sub(r" (by|to|from) \S+ port \d+", "", reason)
+
+
+def on_host(host, script, *args, rid=None, timeout=60):
+    """One short command on the host -> its stdout. `rid` lets a stop request
+    for that run end the wait, which returns None."""
+    proc = subprocess.Popen(ssh_argv(host, script, *args), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_spawn_kwargs())
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            out, err = proc.communicate(timeout=.3)
+            break
+        except subprocess.TimeoutExpired:
+            stopping = rid and read_job(rid)["status"] == "stopping"
+            if stopping or time.monotonic() >= end:
+                kill_tree(proc.pid)
+                proc.communicate()
+                if stopping:
+                    return None
+                raise ValueError(f"{host} did not answer within {timeout:g}s") from None
+    text = err.decode("utf-8", "replace")
+    if proc.returncode == 255 or proc.returncode < 0:
+        raise ValueError(f"cannot reach {host} over ssh: {ssh_reason(text)}")
+    if proc.returncode == 127:
+        raise ValueError(f"Gray is not installed on {host}")
+    if proc.returncode:
+        raise ValueError(f"{host}: {limited(text.strip(), 400) or f'exit {proc.returncode}'}")
+    return out.decode("utf-8", "replace")
+
+
+def host_providers(host, rid=None):
+    """The connected model providers of the Gray on that machine."""
+    out = on_host(host, HOST_FIND + "exec gray --dump-models", rid=rid)
+    if out is None:
+        return None
+    try:
+        rows = json.loads(out)["providers"]
+        return [{"id": p["id"], "name": p.get("name") or p["id"], "active": bool(p.get("active")),
+                 "models": {m["id"].lower(): m["id"] for m in p.get("models") or []}}
+                for p in rows if p.get("connected") or p.get("detected")]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError(f"the Gray on {host} did not list its models; update it there") from None
+
+
+def resolve_on_host(spec, prefer, context, live, host):
+    """A model spec -> (model, provider id, label) from the host's own
+    providers. `prefer` is the caller's provider, which wins when a bare id is
+    offered by several."""
+    if not live:
+        raise ValueError(f"no model provider is signed in on {host}: open Gray there with "
+                         f"`gray machines {host}` and connect one with /models")
+
+    def named(head):
+        tags = [(p, {norm_tag(t) for t in (p["id"], p["name"], *p["id"].split(":"))})
+                for p in live]
+        first = norm_tag(head.split(":")[0])
+        return ([p for p, t in tags if norm_tag(head) in t] or [p for p, t in tags if first in t]
+                or [p for p, t in tags if first and any(x.startswith(first) for x in t)])
+
+    def offered(pool, want):
+        near = difflib.get_close_matches(want.lower(), [m for p in pool for m in p["models"]], 200, .3)
+        return "; ".join(f"{p['name']}: " + (", ".join(
+            [p["models"][m] for m in dict.fromkeys(near) if m in p["models"]][:5]
+            or list(p["models"].values())[:5]) or "no model list") for p in pool)
+
+    head, _, tail = spec.partition("/")
+    pool, want = live, spec
+    if tail and named(head):
+        pool, want = named(head), tail
+        if len(pool) == 1 and not pool[0]["models"]:
+            return tail, pool[0]["id"], f"{pool[0]['name']} · {tail}"
+    ids = {}
+    for p in pool:
+        for mid in p["models"].values():
+            entry = ids.setdefault(mid, {"providers": set(), "lists": set()})
+            entry["providers"].add(p["id"])
+            entry["lists"].add(p["id"])
+    if want.endswith("[1m]") and want.lower() not in {m.lower() for m in ids}:
+        want = want[:-4]
+    try:
+        model = resolve_model(want, {"ids": ids, "qualified": {}, "configured": None}) if ids else want
+    except ValueError as exc:
+        if "ambiguous" in str(exc):
+            raise
+        model = want
+    hits = [p for p in pool if model.lower() in p["models"]]
+    if not hits:
+        if tail and pool is live:
+            raise ValueError(f"provider '{head}' is not signed in on {host}, and no provider there "
+                             f"offers '{spec}'. Available there: {offered(live, tail)}")
+        raise ValueError(f"{host} has no model '{spec}'. Available there: {offered(pool, want)}")
+    if len(hits) > 1:
+        mine = {norm_tag(t) for t in prefer or []}
+        hits = ([p for p in hits if mine & {norm_tag(p["id"]), norm_tag(p["name"])}]
+                or [p for p in hits if p["active"]] or hits)
+    if len(hits) > 1:
+        raise ValueError(f"model '{spec}' is offered by several providers on {host}; give one of: "
+                         + ", ".join(f"{p['id']}/{model}" for p in hits))
+    table = hits[0]["models"]
+    model = table[model.lower()]
+    if context_limit(context) > CTX_1M_ABOVE and "claude" in model.lower():
+        model = table.get(f"{model}[1m]".lower(), model)
+    return model, hits[0]["id"], f"{hits[0]['name']} · {model}"
+
+
+def own_provider():
+    """The caller's provider as [id, display name]; [] when it has no id."""
+    pid = os.environ.get("GRAY_PROVIDER_ID", "").strip()
+    return [pid] + [p["name"] for p in plugin_providers()
+                    if f"{p['key']}:{p['id']}" == pid] if pid else []
+
+
+def host_argv(job, argv, env):
+    """The ssh command that runs `argv` (gray and its arguments) on the host."""
+    host = job["host"]
+
+    def row(text):
+        return json.dumps({"protocol": 1, "type": "error", "message": text})
+
+    texts = {"cwd": job.get("host_cwd") or "~",
+             "no_gray": row(f"Gray is not installed on {host}"),
+             "no_cwd": row(f"cwd {job.get('host_cwd')} is not a folder on {host}"),
+             "no_grant": row(f"the subagents plugin is missing on {host}, so the tools limit "
+                             "cannot be enforced there") if env.get("GRAY_NARROW_GRANT") is not None
+             else ""}
+    script = "".join(f"{k}={sh_quote(v)}\n" for k, v in texts.items()) + HOST_RUN
+    pairs = [f"{k}={env[k]}" for k in HOST_ENV if k in env]
+    return ssh_argv(host, script, *pairs, f"GRAY_AGENT_NAME={run_handle(job)}", "gray", *argv[1:])
+
+
+def host_failure(job, code, st, plain):
+    """(error, result) of a phase on another machine that did not finish well."""
+    host = job["host"]
+    if code == 255 or code < 0:
+        if not st["sid"]:
+            return f"cannot reach {host} over ssh: {ssh_reason(plain)}", ""
+        return (f"lost the ssh link to {host}, which ends the run there; "
+                f"steer {run_handle(job)} 'continue' resumes it on {host}", "")
+    lines = [ln.strip()[7:] for ln in plain.splitlines() if ln.strip().lower().startswith("error: ")]
+    said = st["error_row"] or (lines[-1].split(" — known ids")[0] if lines else "")
+    if not said and code in (137, 143):
+        said = (f"the run was ended there, by something on {host} or after minutes without contact; "
+                f"steer {run_handle(job)} 'continue' resumes it")
+    return f"on {host}: {said or (f'child exited {code}' if code else 'the child returned no output')}", plain
+
+
 def clean_tools(value):
     """A `tools:` allowlist CSV — gray-narrow owns the real grammar; here we
     only bound it (string, printable, no NUL/newline, <=4096)."""
@@ -1570,6 +1822,8 @@ def job_view(job):
     view["name"] = job.get("name", "")
     view["activity"] = job.get("activity", "")
     view["child_session"] = job.get("child_session", "")
+    if job.get("host"):
+        view["host"] = job["host"]
     view["steer_queue"] = len(job.get("steer_queue") or [])
     view["phases"] = len(job.get("phases") or [])
     queue = f" · {view['steer_queue']} steered" if view["steer_queue"] else ""
@@ -1585,7 +1839,8 @@ def job_view(job):
         if writes is not None:
             stats += ", no writes" if not writes else f", {writes} writes"
     head = " · ".join(x for x in (job.get("model", ""),
-                                  f"ctx {job['context']}" if job.get("context") else "") if x)
+                                  f"ctx {job['context']}" if job.get("context") else "",
+                                  f"on {job['host']}" if job.get("host") else "") if x)
     model = f" <{head}>" if head else ""
     wt = f"\n{job['worktree_note']}" if job.get("worktree_note") else ""
     result = job.get("result", "")
@@ -1618,7 +1873,8 @@ def status_job(rid=None, sid="", all_runs=False):
         jobs = [j for j in jobs if visible_to(j, sid, cwd)]
     def line(j):
         head = " · ".join(x for x in (j.get("model", ""),
-                                     f"ctx {j['context']}" if j.get("context") else "") if x)
+                                     f"ctx {j['context']}" if j.get("context") else "",
+                                     f"on {j['host']}" if j.get("host") else "") if x)
         return (f"{run_handle(j)} [{j['status']}{write_flag(j)}]"
                 f"{f' <{head}>' if head else ''}: {j['task'][:100]}")
     keys = ("run_id", "name", "status", "created", "model", "effort", "context")
@@ -1964,12 +2220,18 @@ def spawn_jobs(args, session):
         # GRAY_MODEL in our env. It must route like an explicit --model: left
         # in the inherited env, a 'plugin:auth/model' spec reached the child
         # unsplit and was sent to the parent's provider as a model id (404).
-        model, provider_env, provider_label, provider_arg = resolve_route(
-            first_set(item.get("model"), args.get("model"),
-                      os.environ.get("GRAY_MODEL") or None), context,
-            chosen=bool(first_set(item.get("model"), args.get("model"),
-                                  os.environ.get("GRAY_SUBAGENTS_MODEL_CHOSEN") or None)))
-        if not provider_env and not provider_arg:
+        host = clean_host(first_set(item.get("host"), args.get("host")))
+        if host:
+            model = clean_model(first_set(item.get("model"), args.get("model"),
+                                          os.environ.get("GRAY_MODEL") or None))
+            provider_env, provider_label, provider_arg = {}, None, None
+        else:
+            model, provider_env, provider_label, provider_arg = resolve_route(
+                first_set(item.get("model"), args.get("model"),
+                          os.environ.get("GRAY_MODEL") or None), context,
+                chosen=bool(first_set(item.get("model"), args.get("model"),
+                                      os.environ.get("GRAY_SUBAGENTS_MODEL_CHOSEN") or None)))
+        if not host and not provider_env and not provider_arg:
             provider_env = {k: os.environ[k] for k in
                             ("GRAY_PROVIDER_ID", "GRAY_AUTH_REF", "GRAY_BASE_URL", "GRAY_MODEL")
                             if os.environ.get(k)}
@@ -1977,7 +2239,11 @@ def spawn_jobs(args, session):
         tools = clean_tools(first_set(item.get("tools"), args.get("tools")))
         approve = clean_tools(first_set(item.get("approve"), args.get("approve")))
         isolation = clean_isolation(first_set(item.get("isolation"), args.get("isolation")))
-        base = clean_cwd(first_set(item.get("cwd"), args.get("cwd"), cwd))
+        if host and isolation:
+            raise ValueError(f"{at}isolation: worktree works only on this computer, not with host {host}")
+        folder = first_set(item.get("cwd"), args.get("cwd"))
+        host_cwd = clean_host_cwd(folder) if host else ""
+        base = cwd if host else clean_cwd(first_set(folder, cwd))
         if isolation == "worktree" and not is_git_repo(base):
             raise ValueError(f"{at}isolation: worktree needs a git repo — {base} is not one"
                              "; pass cwd: <repo>")
@@ -1993,7 +2259,9 @@ def spawn_jobs(args, session):
                              effort=effort,
                              context=context, tools=tools,
                              approve=approve, isolation=isolation, timeout=timeout,
-                             max_phases=max_phases, cwd=base))
+                             max_phases=max_phases, cwd=base,
+                             on={"host": host, "host_cwd": host_cwd,
+                                 "prefer": own_provider()} if host else {}))
     # Materialize outside the registry lock: uuids, narrowing plans (a
     # subprocess), worktrees (git) — no other run should wait on them.
     worktrees = []
@@ -2056,7 +2324,8 @@ def spawn_jobs(args, session):
                        timeout=p["timeout"], max_phases=p["max_phases"], depth=depth,
                        created=time.time(),
                        status=QUEUED if queue_now else "running", result="", error="",
-                       noticed=False, activity="", child_session="", steer_queue=[], phases=[])
+                       noticed=False, activity="", child_session="", steer_queue=[], phases=[],
+                       **p["on"])
             if queue_now:
                 # Holds no slot and no supervisor until start_queued launches it.
                 job.update(queue_seq=stamp,
@@ -2100,7 +2369,8 @@ def spawn_jobs(args, session):
     later = [j for j in records if j["status"] == QUEUED]
     def handle(j):
         arrow = f" → {j['provider_label']}" if j.get("provider_label") else ""
-        return f"{j['name']} [{j['run_id'][:8]}]{arrow}"
+        where = f" on {j['host']}" if j.get("host") else ""
+        return f"{j['name']} [{j['run_id'][:8]}]{arrow}{where}"
 
     parts = []
     if now:
@@ -2265,7 +2535,7 @@ def adopt_runs(source, sid):
     return {"done": True, "adopted": adopted}
 
 
-def steer_job(rid, message, sid=""):
+def steer_job(rid, message, sid="", files=False):
     """Queue a follow-up into the child's own session. A running job hands the
     message to the live child on its stdin, injected at its next model step; a
     message no turn consumed becomes a resume phase. Finished jobs are revived
@@ -2285,6 +2555,9 @@ def steer_job(rid, message, sid=""):
             adopted_from = job.get("session_id") or ""
         if job["status"] == "stopping":
             raise ValueError(f"run {rid} is stopping")
+        if files and job.get("host"):
+            raise ValueError(f"{run_handle(job)} runs on {job['host']} and cannot read files on this "
+                             "computer: copy them there first and name the path in the message")
         queue = job.setdefault("steer_queue", [])
         if len(queue) >= 16:
             raise ValueError("steer queue is full (16 pending)")
@@ -2360,24 +2633,36 @@ def foreign_session_id(rid):
     return None
 
 
+def transcript_rows(stream):
+    entries = []
+    for line in stream:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("message"), dict):
+            entries.append(row)
+    return entries
+
+
 def transcript_entries(sid):
     path = sessions_dir() / f"{sid}.jsonl"
-    entries = []
     try:
         with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict) and isinstance(row.get("message"), dict):
-                    entries.append(row)
+            return transcript_rows(stream)
     except OSError:
-        pass
-    return entries
+        return []
+
+
+def host_transcript(job, lines):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job["child_session"]):
+        raise ValueError("the host reported an invalid session id")
+    out = on_host(job["host"], 'tail -n "$1" "${GRAY_HOME:-$HOME/.gray}/sessions/$2.jsonl"',
+                  lines * 3 + 20, job["child_session"], timeout=30)
+    return transcript_rows(out.splitlines())
 
 
 def arg_text(args, key):
@@ -2436,7 +2721,7 @@ def render_entry(entry):
     return out
 
 
-def view_transcript(rid, lines=None):
+def view_transcript(rid, lines=None, fetch=True):
     """Transcript tail for a managed run (child_session) or a foreign worker
     (session slug, or pid resolved through the .open holder record)."""
     if not isinstance(rid, str) or not rid.strip():
@@ -2445,7 +2730,7 @@ def view_transcript(rid, lines=None):
     lines = 40 if lines is None else int(lines)
     if not 1 <= lines <= 500:
         raise ValueError("lines must be 1–500")
-    header, sid = "", None
+    header, sid, job = "", None, {}
     try:
         job = read_job(resolve_rid(rid))
         sid = job.get("child_session") or None
@@ -2462,7 +2747,15 @@ def view_transcript(rid, lines=None):
         if rid == "last" and not all_jobs():
             return {"content": "no subagent runs yet — gray subagents run --name NAME 'task'"}
         raise ValueError(f"unknown run, worker, or session '{rid}'")
-    entries = transcript_entries(sid)
+    if job.get("host") and not fetch:
+        text = job.get("result") or job.get("activity") or "working"
+        return {"content": limited(f"{header}\n{text}\n— transcript is on {job['host']}: "
+                                   f"gray subagents view {run_handle(job)} reads it")}
+    try:
+        entries = host_transcript(job, lines) if job.get("host") else transcript_entries(sid)
+    except ValueError as exc:
+        return {"content": limited(f"{header}\n{job.get('result') or ''}\n"
+                                   f"(transcript is on {job['host']} and unavailable now: {exc})")}
     body = []
     for entry in entries[-lines:]:
         body.extend(render_entry(entry))
@@ -2514,8 +2807,25 @@ def run_phase(rid, prompt, resume_sid, job):
     ok_tools, writes); ok_tools counts tool calls that ran without an error
     marker — the stall guard's progress evidence — and writes counts calls
     that plausibly changed files (the empty-completion marker's evidence)."""
-    binary, timeout = job["binary"], job["timeout"]
-    if not binary or not Path(binary).is_file():
+    binary, timeout, host = job["binary"], job["timeout"], job.get("host")
+    if host and job.get("model") and not job.get("routed"):
+        try:
+            with registry():
+                cur = read_job(rid)
+                cur["activity"] = f"checking models on {host}"
+                write_job(cur)
+            live = host_providers(host, rid)
+            if live is None:
+                return "stopped", "stopped by request", "", 0, 0
+            model, pid, label = resolve_on_host(job["model"], job.get("prefer"),
+                                                job.get("context"), live, host)
+        except ValueError as exc:
+            return "failed", str(exc), "", 0, 0
+        with registry():
+            job = read_job(rid)
+            job.update(routed=True, model=model, provider_arg=pid, provider_label=label)
+            write_job(job)
+    if not host and (not binary or not Path(binary).is_file()):
         resolved_bin = shutil.which(os.environ.get("GRAY_SUBAGENTS_BIN") or "gray")
         if resolved_bin:
             binary = resolved_bin
@@ -2524,7 +2834,9 @@ def run_phase(rid, prompt, resume_sid, job):
                 cur["binary"] = binary
                 write_job(cur)
     cwd = job.get("worktree") or ""
-    if not cwd or not Path(cwd).is_dir():
+    if host:
+        cwd = None
+    elif not cwd or not Path(cwd).is_dir():
         if job.get("isolation") == "worktree":
             repo = job["cwd"]
             wt_dir = root() / "worktrees"
@@ -2584,6 +2896,8 @@ def run_phase(rid, prompt, resume_sid, job):
     # Long-running delegated work outlives the default print-mode request
     # meter; GRAY_SUBAGENTS_MAX_REQUESTS (default 256) widens it for children.
     argv += ["--max-requests", os.environ.get("GRAY_SUBAGENTS_MAX_REQUESTS") or "256"]
+    if host:
+        argv, env = host_argv(job, argv, env), None
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             **_spawn_kwargs())
@@ -2692,7 +3006,13 @@ def run_phase(rid, prompt, resume_sid, job):
 
         threading.Thread(target=read_output, daemon=True).start()
         stdout_eof = False
+        beat = time.monotonic()
         while True:
+            if host and time.monotonic() - beat >= HOST_BEAT:
+                beat = time.monotonic()
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdin.write(b"\n")
+                    proc.stdin.flush()
             with registry():
                 job = read_job(rid)
                 stopping = job["status"] == "stopping"
@@ -2743,7 +3063,22 @@ def run_phase(rid, prompt, resume_sid, job):
             if stopping:
                 # The run reads as stopped only once its tree is gone: TERM,
                 # then KILL after STOP_GRACE. A survivor is named, not hidden.
+                confirmed = not host
+                if host:
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
+                    end = time.monotonic() + HOST_STOP_GRACE
+                    while proc.poll() is None and time.monotonic() < end:
+                        with contextlib.suppress(queue.Empty):
+                            output.get(timeout=.05)
+                    confirmed = proc.poll() is not None and 0 <= proc.poll() < 255
                 survivors = terminate_tree(proc)
+                if not confirmed:
+                    with registry():
+                        job = read_job(rid)
+                        job["stop_note"] = (f"{host} did not confirm it; the run there ends by itself "
+                                            "within 3 minutes of losing the link")
+                        write_job(job)
                 if survivors:
                     log_event(rid, "stop_incomplete", survivors=survivors)
                     with registry():
@@ -2789,6 +3124,8 @@ def run_phase(rid, prompt, resume_sid, job):
             else:
                 status = "failed"
                 error = st["error_row"] or (f"child exited {code}" if code else "child returned empty output")
+                if host:
+                    error, result = host_failure(job, code, st, result)
         requeue_unsent()
         return status, error, result, st["ok_tools"], st["writes"]
     finally:

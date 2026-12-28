@@ -48,6 +48,14 @@ any later session can inspect, steer, or stop them.
 - `run --isolation worktree` gives the child its own git worktree — required
   when parallel runs edit the same repo. Clean worktrees are removed with
   their branch; dirty ones stay and report a "worktree kept" note.
+- `run --host HOST` (an ssh alias or `user@host`; `host` on `subagent_spawn`)
+  runs the whole child — agent loop, model calls and tools — on another
+  computer. This machine keeps only a supervisor and one ssh link. The Gray
+  there uses its own sign-ins, plugins and models; nothing is copied to it.
+  `--cwd` is a folder there (default: its home), and `--isolation` and
+  attachments are refused. Status, view, steer and stop work as usual, and a
+  finished run resumes on the same host. Stopping the run or losing the link
+  ends the remote processes; a silently dead link ends them within 3 minutes.
 - A timed-out run reports marked partial output and stays steerable —
   `steer NAME 'continue'` resumes where it stopped.
 - `view [NAME]` prints a run's transcript tail; bare `view` shows the latest run.
@@ -270,7 +278,7 @@ over this same supervisor — a mechanics port of
 [prime-agent](https://github.com/PrimeIntellect-ai/prime-agent)'s recursive
 subagent API (MIT-licensed; no prime-agent code is copied):
 
-- `subagent_spawn {prompt, name?, model?, effort?, isolation?}` — admit a
+- `subagent_spawn {prompt, name?, model?, effort?, host?, isolation?}` — admit a
   child, return a handle immediately, never the answer. `tasks: [...]` fans
   out 1–8 in one admission. Depth-1 is enforced by the supervisor itself;
   no per-session spawn budget — `max_running` caps concurrency (default 128).

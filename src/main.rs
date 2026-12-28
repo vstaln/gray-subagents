@@ -76,6 +76,11 @@ enum Action {
         /// from with --isolation. Defaults to this session's cwd.
         #[arg(long)]
         cwd: Option<String>,
+        /// Run the whole child on another computer over ssh: an ssh alias or
+        /// user@host. It uses the Gray and sign-ins there, and --cwd is a
+        /// folder there (default: the home folder).
+        #[arg(long)]
+        host: Option<String>,
         /// Phase budget for this run — the task turn plus each steered
         /// follow-up (1-1024, default 32; GRAY_SUBAGENTS_MAX_PHASES overrides).
         #[arg(long)]
@@ -294,9 +299,9 @@ pub(crate) fn backend(
         "import sys,json\nns={'__name__':'gray_subagents_backend','__file__':sys.argv[1]}\nexec(compile(open(sys.argv[1],encoding='utf-8').read(),sys.argv[1],'exec'),ns)\nargs=json.load(sys.stdin)\naction=sys.argv[2]\n",
         "if action=='run': result=ns['spawn_jobs'](args,args.get('session') or {'cwd':__import__('os').getcwd()})\n",
         "elif action=='status': result=ns['status_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('all')))\n",
-        "elif action=='view': result=ns['view_transcript'](args.get('run_id'),args.get('lines'))\n",
+        "elif action=='view': result=ns['view_transcript'](args.get('run_id'),args.get('lines'),args.get('fetch',True))\n",
         "elif action=='stop': result=ns['stop_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('global')))\n",
-        "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'],(args.get('session') or {}).get('id',''))\n",
+        "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'],(args.get('session') or {}).get('id',''),bool(args.get('files')))\n",
         "elif action=='adopt': result=ns['adopt_runs'](args['source'],args['session']['id'])\n",
         "elif action=='context': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''))}\n",
         "elif action=='notices': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),False)}\n",
@@ -485,6 +490,9 @@ pub(crate) struct Entry {
     /// job sessions. Empty while the child has not reached one, or for
     /// foreign workers holding no `.open` file.
     pub session: String,
+    /// The computer the run is on when it is not this one; its session file
+    /// is there too, so `session` is empty.
+    pub host: String,
     /// Registry status verbatim; adopted workers are always "running".
     pub status: String,
     pub owner: String,
@@ -527,6 +535,7 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
         });
         for job in jobs {
             let status = job["status"].as_str().unwrap_or("lost");
+            let host = job["host"].as_str().unwrap_or("");
             let active = matches!(status, "running" | "stopping" | "waiting");
             // A queued run holds no slot and has no `finished` stamp yet, so it
             // is live for the stale-row filter as well.
@@ -568,7 +577,7 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
                         // in the record, not the UI.
                         let a = job["child_session"]
                             .as_str()
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && host.is_empty())
                             .and_then(session_activity)
                             .unwrap_or_else(|| job["activity"].as_str().unwrap_or("").into());
                         let a = a.strip_prefix("$ ").unwrap_or(&a);
@@ -623,6 +632,10 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
                                 .filter(|c| !c.is_empty())
                                 .map(|c| format!("ctx {c}"))
                                 .unwrap_or_default(),
+                            Some(host)
+                                .filter(|h| !h.is_empty())
+                                .map(|h| format!("on {h}"))
+                                .unwrap_or_default(),
                         ] {
                             if !part.is_empty() {
                                 m.push_str(&format!(" · {part}"));
@@ -634,7 +647,12 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
                     state,
                 },
                 target: job["run_id"].as_str().unwrap_or("").into(),
-                session: job["child_session"].as_str().unwrap_or("").into(),
+                session: job["child_session"]
+                    .as_str()
+                    .filter(|_| host.is_empty())
+                    .unwrap_or("")
+                    .into(),
+                host: host.into(),
                 status: status.into(),
                 owner: job["session_id"].as_str().unwrap_or("").into(),
                 managed: true,
@@ -646,6 +664,7 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
         entries.push(Entry {
             target: w.session.clone().unwrap_or_else(|| w.name.clone()),
             session: w.session.clone().unwrap_or_default(),
+            host: String::new(),
             status: "running".into(),
             owner: String::new(),
             managed: false,
@@ -848,7 +867,10 @@ fn open(target: &str) -> Result<Value> {
     Ok(open_card(
         &name,
         detail["status"].as_str().unwrap_or("lost"),
-        detail["child_session"].as_str().unwrap_or(""),
+        detail["child_session"]
+            .as_str()
+            .filter(|_| detail["host"].is_null())
+            .unwrap_or(""),
         true,
     ))
 }
@@ -931,7 +953,7 @@ pub(crate) fn chat(
         )
     });
     let steer = |rid: &str| {
-        let mut args = json!({"run_id": rid, "message": text});
+        let mut args = json!({"run_id": rid, "message": text, "files": !files.is_empty()});
         if let Some(id) = sid.filter(|s| !s.is_empty()) {
             args["session"] = json!({"id": id});
         }
@@ -1634,6 +1656,15 @@ pub(crate) fn resolve_model(spec: &str) -> Result<String> {
     model_catalog::resolve_model(spec, &home()?)
 }
 
+/// A run on another computer resolves its model there, from the catalog of the
+/// Gray it runs on.
+pub(crate) fn model_for(spec: &str, host: Option<&str>) -> Result<String> {
+    match host {
+        Some(host) if host != "local" => Ok(spec.to_string()),
+        _ => resolve_model(spec),
+    }
+}
+
 const USAGE: &str = "Subagents: spawn with `kit subagent_spawn`, never `gray subagents run`. Fan independent work out with `tasks` (1-8). A finished child's report arrives as your next message: end your turn instead of polling with `kit subagent_check`. `kit subagent_message` steers a running child or gives an idle named one more work, `kit subagent_stop` ends. Pass a descriptive `name`; omit `model` to inherit the session's model, or prefix with a connected provider (`provider/model`, e.g. `openai/gpt-6.2-sol`) when routing across providers. Set `isolation: worktree` when parallel runs edit one repo, and pass `cwd: <repo>` when this session's cwd is not that repo — a worktree is cut from `cwd` (default: this session's cwd) and a non-repo base fails before the child starts. Runs are detached and outlive this session. The `gray subagents` CLI is the fallback; `--help` documents it.";
 
 const USAGE_DETAIL: &str = include_str!("../AGENTS.md");
@@ -1702,6 +1733,7 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             approve,
             isolation,
             cwd,
+            host,
             max_phases,
         } => {
             let mut args = json!({"task":task.join(" ")});
@@ -1722,7 +1754,10 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
                 args["max_phases"] = json!(max_phases);
             }
             if let Some(model) = model {
-                args["model"] = json!(resolve_model(&model)?);
+                args["model"] = json!(model_for(&model, host.as_deref())?);
+            }
+            if let Some(host) = host {
+                args["host"] = json!(host);
             }
             if let Some(effort) = effort {
                 args["effort"] = json!(check_effort(&effort)?);
