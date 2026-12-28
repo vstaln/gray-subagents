@@ -1429,10 +1429,6 @@ AUTOGROUP_EVERY = 5.0
 
 
 def lower_priority(root_pid=None):
-    """Lower the CPU priority of this supervisor's session, or of every session
-    under `root_pid`. With autogroup on, nice has no effect between sessions,
-    and each new session starts at 0 again. Best effort; False means the
-    kernel refused a write that came within 0.1s of another."""
     if not sys.platform.startswith("linux"):
         return True
     done = True
@@ -1457,6 +1453,7 @@ SSH_OPTS = ("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
 HOST = re.compile(r"[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]{0,254}")
 HOST_BEAT = 15.0
 HOST_STOP_GRACE = 10.0
+HOST_PROMPT_LIMIT = 100_000
 HOST_ENV = ("GRAY_SUBAGENTS_ACTIVE", "GRAY_SESSION_ORIGIN", "GRAY_SUBAGENTS_DEPTH",
             "GRAY_NO_RESUME", "GRAY_STDIN_STEER", "NO_COLOR", "TERM",
             "GRAY_SHOW_REASONING", "GRAY_MODEL", "GRAY_THINKING_EFFORT",
@@ -1523,7 +1520,6 @@ exit "$code"
 
 
 def clean_host(value):
-    """An ssh alias or user@host; None and 'local' mean this computer."""
     if value is None or value == "local":
         return None
     if not isinstance(value, str) or not HOST.fullmatch(value) or "@-" in value:
@@ -1551,7 +1547,6 @@ def places_path():
 
 
 def load_places():
-    """places.json -> (default place or None, {name: place})."""
     try:
         data = json.loads(places_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -1574,7 +1569,6 @@ def find_place(name):
 
 @contextlib.contextmanager
 def edit_places():
-    """Hold the lock and yield {"default", "places"}; saved when the block ends well."""
     places_path().parent.mkdir(parents=True, exist_ok=True)
     root().mkdir(parents=True, exist_ok=True, mode=0o700)
     with file_lock(root() / "places.lock"):
@@ -1604,12 +1598,11 @@ def place_lock(name):
 
 
 def pick_place(host, folder, isolation):
-    """Where one spawn runs -> (place name or "", host or None, its folder, up?).
-    An explicit host wins, then the default place, then this computer. Work
-    that names a folder here or wants a worktree is not sent to a default."""
+    if host == "local":
+        return "local", None, "", False
     default, places = load_places()
-    here = ("local" if default else "", None, "", False)
     if host is None:
+        here = ("local" if default else "", None, "", False)
         if default is None or isolation:
             return here
         if isinstance(folder, str) and folder.strip() and Path(folder.strip()).expanduser().is_dir():
@@ -1618,8 +1611,6 @@ def pick_place(host, folder, isolation):
         if default not in places:
             raise ValueError(f"the default place '{default}' is not in {places_path()}; pick another "
                              "with `gray subagents places default NAME`, or pass host: local")
-    if host == "local":
-        return here
     place = places.get(host) if isinstance(host, str) else None
     if place is None:
         return "", clean_host(host), "~", False
@@ -1630,10 +1621,13 @@ def pick_place(host, folder, isolation):
 
 
 def where_job(job):
-    """The name of the computer a run is on; "" when nothing needs saying."""
     if job.get("place") == "local":
         return "this computer"
     return job.get("place") or job.get("host") or ""
+
+
+def cost_note(place):
+    return f"{place} stays on and costs money until `gray subagents places down {place}`"
 
 
 def say(text):
@@ -1641,9 +1635,6 @@ def say(text):
 
 
 def place_up(name):
-    """Switch a place on if it is not on yet, wait for ssh, return its host. A
-    start whose outcome is unknown is never repeated: it may have left a paid
-    machine running."""
     place = find_place(name)
     if not place.get("up"):
         return clean_host(place.get("host") or "")
@@ -1651,17 +1642,16 @@ def place_up(name):
         place = find_place(name)
         host, down = place.get("host"), f"`gray subagents places down {name}`"
         if not host:
-            if place.get("up_since") and not place.get("up_failed"):
+            if place.get("up_since"):
                 raise ValueError(f"an earlier start of {name} did not finish, so its machine may be running "
                                  f"and costing money. Run {down} first, or check with its provider")
-            update_place(name, up_since=time.time(), up_failed=None)
+            update_place(name, up_since=time.time())
             say(f"starting {name}: {place['up']}")
             proc = subprocess.run(place["up"], shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
             lines = [ln.strip() for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
             if proc.returncode:
-                update_place(name, up_failed=True)
-                raise ValueError(f"the up command of {name} failed (exit {proc.returncode}); check with its "
-                                 "provider that it left no machine running")
+                raise ValueError(f"the up command of {name} failed (exit {proc.returncode}), so its machine may be "
+                                 f"running and costing money. Run {down} before starting it again")
             try:
                 host = clean_host(lines[-1] if lines else "")
             except ValueError:
@@ -1698,14 +1688,12 @@ def place_down(name):
             if code:
                 raise ValueError(f"the down command of {name} failed (exit {code}): it may still be running and "
                                  "costing money. If it is already gone, remove the place and add it again")
-        update_place(name, host=None, up_since=None, up_failed=None)
+        update_place(name, host=None, up_since=None)
         return (f"{name} is down" if place.get("down") else
                 f"{name} has no down command: switch the machine off yourself. It is recorded as off")
 
 
 def start_place(rid, name):
-    """`places up` for a run, in its own process so that a stop ends the wait
-    but never cuts the user's command short. -> host, or None when stopping."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--places", "up", name],
                                 stdin=subprocess.DEVNULL, stdout=out, stderr=err, **_spawn_kwargs())
@@ -1800,7 +1788,6 @@ def list_places():
 
 
 def check_place(name):
-    """-> (report, ok): the first failure, with the one command that fixes it."""
     place = find_place(name)
     host, folder = place.get("host"), place.get("dir") or "~"
     if not host:
@@ -1880,15 +1867,12 @@ def ssh_argv(host, script, *args):
 
 
 def ssh_reason(text):
-    """What ssh said went wrong, without the address it may carry."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     reason = lines[-1].rsplit(": ", 1)[-1].rstrip(".") if lines else "the connection closed"
     return re.sub(r" (by|to|from) \S+ port \d+", "", reason)
 
 
 def on_host(host, script, *args, rid=None, timeout=60):
-    """One short command on the host -> its stdout. `rid` lets a stop request
-    for that run end the wait, which returns None."""
     proc = subprocess.Popen(ssh_argv(host, script, *args), stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_spawn_kwargs())
     end = time.monotonic() + timeout
@@ -1915,7 +1899,6 @@ def on_host(host, script, *args, rid=None, timeout=60):
 
 
 def host_providers(host, rid=None):
-    """The connected model providers of the Gray on that machine."""
     out = on_host(host, HOST_FIND + "exec gray --dump-models", rid=rid)
     if out is None:
         return None
@@ -1929,9 +1912,6 @@ def host_providers(host, rid=None):
 
 
 def resolve_on_host(spec, prefer, context, live, host):
-    """A model spec -> (model, provider id, label) from the host's own
-    providers. `prefer` is the caller's provider, which wins when a bare id is
-    offered by several."""
     if not live:
         raise ValueError(f"no model provider is signed in on {host}: open Gray there with "
                          f"`gray machines {host}` and connect one with /models")
@@ -1990,14 +1970,12 @@ def resolve_on_host(spec, prefer, context, live, host):
 
 
 def own_provider():
-    """The caller's provider as [id, display name]; [] when it has no id."""
     pid = os.environ.get("GRAY_PROVIDER_ID", "").strip()
     return [pid] + [p["name"] for p in plugin_providers()
                     if f"{p['key']}:{p['id']}" == pid] if pid else []
 
 
 def host_argv(job, argv, env):
-    """The ssh command that runs `argv` (gray and its arguments) on the host."""
     host = job["host"]
 
     def row(text):
@@ -2015,7 +1993,6 @@ def host_argv(job, argv, env):
 
 
 def host_failure(job, code, st, plain):
-    """(error, result) of a phase on another machine that did not finish well."""
     host = job["host"]
     if code == 255 or code < 0:
         if not st["sid"]:
@@ -2213,7 +2190,8 @@ def job_view(job):
         handle = run_handle(job)
         resume = f"; steer {handle} 'continue' resumes this session" if job.get("child_session") else ""
         result = f"(partial output — run did not finish{resume})\n{result}"
-    view["content"] = limited(f"{run_handle(job)} [{job['status']}{queue}]{model} · run {job['run_id']}{stats}{activity}\n{job.get('error', '')}\n{result}{wt}")
+    cost = f"\n{cost_note(job['place'])}" if job.get("up") else ""
+    view["content"] = limited(f"{run_handle(job)} [{job['status']}{queue}]{model} · run {job['run_id']}{stats}{activity}\n{job.get('error', '')}{cost}\n{result}{wt}")
     return view
 
 
@@ -2619,6 +2597,9 @@ def spawn_jobs(args, session):
                   f"# Task\n\n{task}\n\nWork only on this assignment. Do not spawn more agents. "
                   "If blocked, report the blocker; do not guess unapproved decisions. "
                   "Return findings, changed paths, and verification in your final answer.")
+        if host and len(sh_quote(prompt).encode("utf-8")) > HOST_PROMPT_LIMIT:
+            raise ValueError(f"{at}task is too long to send to {place or host}: it passes {HOST_PROMPT_LIMIT} "
+                             "bytes once quoted for ssh; copy it to a file there and name the path")
         prepared.append(dict(task=task, prompt=prompt, name=name,
                              model=model, provider_env=provider_env,
                              provider_label=provider_label, provider_arg=provider_arg,
@@ -2749,6 +2730,7 @@ def spawn_jobs(args, session):
             handle(j) + f" queued (cap {cap}; {ahead[j['run_id']]} ahead)"
             for j in later) + ".")
     notes = "".join(j.get("narrow_note", "") and f" {j['name']}:{j['narrow_note']}" for j in records)
+    parts += [cost_note(p) + "." for p in dict.fromkeys(j["place"] for j in records if j.get("up"))]
     text = (" ".join(parts) + f"{notes} "
             "Results arrive at your next turn; status/stop work on name or id, "
             "and steer (gray subagents steer NAME 'follow-up') redirects the same child session.")
@@ -2788,7 +2770,8 @@ def notify_parent_inbox(job):
     # report as markdown — instead of a bare text line. `card` stays as the
     # fallback for readers that only understand {card, prompt}.
     result = (job.get("result") or "").strip()
-    body_text = limited(f"{status}: {job.get('error', '')}\n{result}"
+    cost = f"\n{cost_note(job['place'])}" if job.get("up") else ""
+    body_text = limited(f"{status}: {job.get('error', '')}{cost}\n{result}"
                         .strip(), 4000) or "(no output)"
     body = json.dumps({
         "card": card,
@@ -2942,6 +2925,12 @@ def steer_job(rid, message, sid="", files=False):
         else:
             if not job.get("child_session"):
                 raise ValueError(f"run {rid} has no resumable child session")
+            if job.get("up"):
+                job["host"] = find_place(job["place"]).get("host")
+                if not job["host"]:
+                    raise ValueError(f"{job['place']} is off, so {run_handle(job)} cannot resume there. Run "
+                                     f"`gray subagents places up {job['place']}` first (you pay for it), then steer again")
+            job.pop("stop_note", None)
             job.update(status="running", error="", finished=None,
                        created=time.time(), activity="")
             try:
@@ -3178,7 +3167,7 @@ def run_phase(rid, prompt, resume_sid, job):
     binary, timeout, host = job["binary"], job["timeout"], job.get("host")
     if not host:
         lower_priority()
-    if host and job.get("up"):
+    if host and job.get("up") and not resume_sid:
         try:
             with registry():
                 cur = read_job(rid)

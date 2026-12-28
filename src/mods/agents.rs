@@ -153,8 +153,13 @@ fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
         run["isolation"] = json!(i);
     }
     if let Some(m) = args["model"].as_str().filter(|s| !s.is_empty()) {
-        run["model"] =
-            json!(crate::model_for(m, args["host"].as_str()).map_err(|e| e.to_string())?);
+        let host = batch
+            .into_iter()
+            .flatten()
+            .filter_map(|task| task["host"].as_str())
+            .find(|host| *host != "local")
+            .or(args["host"].as_str());
+        run["model"] = json!(crate::model_for(m, host).map_err(|e| e.to_string())?);
     }
     if let Some(e) = args["effort"].as_str().filter(|s| !s.is_empty()) {
         run["effort"] = json!(crate::check_effort(e).map_err(|e| e.to_string())?);

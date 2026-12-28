@@ -291,7 +291,6 @@ fn idle_context(args: &Value) -> Result<bool> {
 }
 // Retain the tested Python process supervisor while the UI/CLI is native Rust.
 // Embedded source makes the installed executable independent of the source tree.
-/// The embedded supervisor script, written out once per version.
 fn runtime() -> Result<PathBuf> {
     let dir = home()?.join("subagents/runtime");
     std::fs::create_dir_all(&dir)?;
@@ -502,8 +501,6 @@ pub(crate) struct Entry {
     /// job sessions. Empty while the child has not reached one, or for
     /// foreign workers holding no `.open` file.
     pub session: String,
-    /// The computer the run is on when it is not this one; its session file
-    /// is there too, so `session` is empty.
     pub host: String,
     /// Registry status verbatim; adopted workers are always "running".
     pub status: String,
@@ -1672,7 +1669,6 @@ pub(crate) fn resolve_model(spec: &str) -> Result<String> {
     model_catalog::resolve_model(spec, &home()?)
 }
 
-/// Whether runs go to another computer unless they say otherwise.
 fn default_is_remote() -> bool {
     let places = || -> Option<Value> {
         serde_json::from_slice(&std::fs::read(home().ok()?.join("places.json")).ok()?).ok()
@@ -1684,8 +1680,6 @@ fn default_is_remote() -> bool {
     })
 }
 
-/// A run on another computer resolves its model there, from the catalog of the
-/// Gray it runs on. With a remote default the supervisor decides where it runs.
 pub(crate) fn model_for(spec: &str, host: Option<&str>) -> Result<String> {
     match host {
         Some(host) if host != "local" => Ok(spec.to_string()),
