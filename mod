@@ -1416,6 +1416,32 @@ def resolve_route(value, context=None, chosen=True):
     return model, provider_env_for(prov, auth), f"{prov['name']} · {model}", None
 
 
+AUTOGROUP_NICE = 10
+AUTOGROUP_EVERY = 5.0
+
+
+def lower_priority(root_pid=None):
+    """Lower the CPU priority of this supervisor's session, or of every session
+    under `root_pid`. With autogroup on, nice has no effect between sessions,
+    and each new session starts at 0 again. Best effort; False means the
+    kernel refused a write that came within 0.1s of another."""
+    if not sys.platform.startswith("linux"):
+        return True
+    done = True
+    for pid in [os.getpid()] if root_pid is None else [root_pid, *descendants(root_pid)]:
+        try:
+            if os.getsid(pid) != pid:
+                continue
+            group = Path(f"/proc/{pid}/autogroup")
+            if not group.read_text().endswith(f" nice {AUTOGROUP_NICE}\n"):
+                group.write_text(str(AUTOGROUP_NICE))
+        except BlockingIOError:
+            done = False
+        except (OSError, ValueError):
+            pass
+    return done
+
+
 SSH_OPTS = ("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
             "-o", "ControlMaster=no", "-o", "ClearAllForwardings=yes",
@@ -2808,6 +2834,8 @@ def run_phase(rid, prompt, resume_sid, job):
     marker — the stall guard's progress evidence — and writes counts calls
     that plausibly changed files (the empty-completion marker's evidence)."""
     binary, timeout, host = job["binary"], job["timeout"], job.get("host")
+    if not host:
+        lower_priority()
     if host and job.get("model") and not job.get("routed"):
         try:
             with registry():
@@ -2901,6 +2929,7 @@ def run_phase(rid, prompt, resume_sid, job):
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             **_spawn_kwargs())
+    lowered = float("-inf")
     with registry():
         job = read_job(rid)
         job.update(child_pid=proc.pid, child_birth=identity(proc.pid))
@@ -3008,6 +3037,10 @@ def run_phase(rid, prompt, resume_sid, job):
         stdout_eof = False
         beat = time.monotonic()
         while True:
+            if not host and time.monotonic() - lowered >= AUTOGROUP_EVERY:
+                lowered = time.monotonic()
+                if not lower_priority(proc.pid):
+                    lowered -= AUTOGROUP_EVERY - .2
             if host and time.monotonic() - beat >= HOST_BEAT:
                 beat = time.monotonic()
                 with contextlib.suppress(OSError, ValueError):
