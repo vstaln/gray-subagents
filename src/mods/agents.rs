@@ -179,7 +179,7 @@ fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
         .map(|(i, r)| {
             let mut handle = json!({"id": r, "name": names.get(i).cloned().unwrap_or(Value::Null)});
             if let Some(job) = job_record(r.as_str().unwrap_or_default()) {
-                for key in ["model", "effort", "host"] {
+                for key in ["model", "effort", "host", "place"] {
                     if let Some(v) = job[key].as_str().filter(|s| !s.is_empty()) {
                         handle[key] = json!(v);
                     }
@@ -440,7 +440,7 @@ pub fn manifest_tools() -> Value {
             "context": {"type": "string", "description": "context ceiling passed as GRAY_COMPACT_AT: '90k', '300k', '1m', or 'auto'; above 200k a Claude model auto-uses its [1m] route — Haiku bills 5x past 100k"},
             "tools": {"type": "string"}, "approve": {"type": "string"},
             "cwd": {"type": "string", "description": "repo path for the child: its working directory, and the repo a worktree is cut from. Defaults to this session's cwd; required when isolation is set and that cwd is not a git repo"},
-            "host": {"type": "string", "description": "run the whole child on another computer over ssh: an ssh alias or user@host. It uses the Gray, sign-ins and models there; cwd is then a folder there (default: its home), and isolation and attachments do not apply. Omit to run on this computer"},
+            "host": {"type": "string", "description": "run the whole child on another computer over ssh: a name from `gray subagents places`, an ssh alias or user@host. It uses the Gray, sign-ins and models there; cwd is then a folder there (default: its home), and isolation and attachments do not apply. Omit for the user's default place, which is this computer unless they set one; with another default, a cwd that exists here or isolation keeps the run here. 'local' is always this computer"},
             "isolation": {"type": "string", "description": "'worktree' gives the child its own git worktree of cwd (or of this session's cwd). Needs a git repo — a spawn from a non-repo path fails before it starts"}}}},
         {"name": "subagent_check",
          "label": "Checked agents",

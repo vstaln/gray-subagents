@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 const VERSION: &str = "gray-subagent-runs 1";
 const WORTH_SAVING: usize = 16;
 const STALE_SECS: u64 = 300;
-const KEEP: [&str; 18] = [
+const KEEP: [&str; 19] = [
     "status",
     "child_pid",
     "child_birth",
@@ -26,6 +26,7 @@ const KEEP: [&str; 18] = [
     "effort",
     "context",
     "host",
+    "place",
 ];
 
 /// What the lists show of every run. Finished runs come from an index keyed

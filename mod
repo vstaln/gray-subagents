@@ -32,6 +32,7 @@ and its sub/* ref dies once its tip is reachable from the repo HEAD — a
 throttled sweep (GRAY_SUBAGENTS_GC_SECS, 30) re-checks kept trees, unclaimed
 worktrees/ dirs and merged sub/* refs on every status call.
 """
+import argparse
 import contextlib
 import difflib
 import hashlib
@@ -40,13 +41,16 @@ import math
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 WINDOWS = os.name == "nt"
@@ -489,10 +493,9 @@ def log_event(rid, event, **fields):
 
 
 @contextlib.contextmanager
-def registry():
-    runs_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+def file_lock(path):
     if WINDOWS:
-        fd = os.open(runs_dir() / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             while True:
                 os.lseek(fd, 0, os.SEEK_SET)
@@ -509,9 +512,14 @@ def registry():
         finally:
             os.close(fd)
         return
-    with (runs_dir() / ".lock").open("a") as lock:
+    with path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+def registry():
+    runs_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    return file_lock(runs_dir() / ".lock")
 
 
 def job_path(rid):
@@ -1533,6 +1541,335 @@ def clean_host_cwd(value):
     return value.strip()
 
 
+PLACE_NAME = re.compile(r"[A-Za-z0-9._-]+")
+PLACE_WAIT = 300
+INSTALL = "curl -fsSL https://gray.alignment.id/install.sh | sh"
+
+
+def places_path():
+    return home() / "places.json"
+
+
+def load_places():
+    """places.json -> (default place or None, {name: place})."""
+    try:
+        data = json.loads(places_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read {places_path()}: {exc}") from None
+    places = data.get("places") if isinstance(data, dict) else None
+    if not isinstance(places, dict) or not all(isinstance(p, dict) for p in places.values()):
+        raise ValueError(f"{places_path()} is not a list of places")
+    default = data.get("default")
+    return (None if default in (None, "", "local") else default), places
+
+
+def find_place(name):
+    place = load_places()[1].get(name)
+    if place is None:
+        raise ValueError(f"no place is named '{name}'; `gray subagents places` lists them")
+    return place
+
+
+@contextlib.contextmanager
+def edit_places():
+    """Hold the lock and yield {"default", "places"}; saved when the block ends well."""
+    places_path().parent.mkdir(parents=True, exist_ok=True)
+    root().mkdir(parents=True, exist_ok=True, mode=0o700)
+    with file_lock(root() / "places.lock"):
+        default, places = load_places()
+        data = {"default": default, "places": places}
+        yield data
+        tmp = places_path().with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as stream:
+            os.chmod(tmp, 0o600)
+            json.dump(data, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        os.replace(tmp, places_path())
+
+
+def update_place(name, **fields):
+    with edit_places() as data:
+        place = data["places"].get(name)
+        if place is not None:
+            place.update(fields)
+            for key in [k for k, v in place.items() if v is None and k != "host"]:
+                del place[key]
+
+
+def place_lock(name):
+    root().mkdir(parents=True, exist_ok=True, mode=0o700)
+    return file_lock(root() / f"place-{name}.lock")
+
+
+def pick_place(host, folder, isolation):
+    """Where one spawn runs -> (place name or "", host or None, its folder, up?).
+    An explicit host wins, then the default place, then this computer. Work
+    that names a folder here or wants a worktree is not sent to a default."""
+    default, places = load_places()
+    here = ("local" if default else "", None, "", False)
+    if host is None:
+        if default is None or isolation:
+            return here
+        if isinstance(folder, str) and folder.strip() and Path(folder.strip()).expanduser().is_dir():
+            return here
+        host = default
+        if default not in places:
+            raise ValueError(f"the default place '{default}' is not in {places_path()}; pick another "
+                             "with `gray subagents places default NAME`, or pass host: local")
+    if host == "local":
+        return here
+    place = places.get(host) if isinstance(host, str) else None
+    if place is None:
+        return "", clean_host(host), "~", False
+    target = place.get("host")
+    if target or not place.get("up"):
+        clean_host(target or "")
+    return host, target or host, clean_host_cwd(place.get("dir") or "~"), bool(place.get("up"))
+
+
+def where_job(job):
+    """The name of the computer a run is on; "" when nothing needs saying."""
+    if job.get("place") == "local":
+        return "this computer"
+    return job.get("place") or job.get("host") or ""
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def place_up(name):
+    """Switch a place on if it is not on yet, wait for ssh, return its host. A
+    start whose outcome is unknown is never repeated: it may have left a paid
+    machine running."""
+    place = find_place(name)
+    if not place.get("up"):
+        return clean_host(place.get("host") or "")
+    with place_lock(name):
+        place = find_place(name)
+        host, down = place.get("host"), f"`gray subagents places down {name}`"
+        if not host:
+            if place.get("up_since") and not place.get("up_failed"):
+                raise ValueError(f"an earlier start of {name} did not finish, so its machine may be running "
+                                 f"and costing money. Run {down} first, or check with its provider")
+            update_place(name, up_since=time.time(), up_failed=None)
+            say(f"starting {name}: {place['up']}")
+            proc = subprocess.run(place["up"], shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            lines = [ln.strip() for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+            if proc.returncode:
+                update_place(name, up_failed=True)
+                raise ValueError(f"the up command of {name} failed (exit {proc.returncode}); check with its "
+                                 "provider that it left no machine running")
+            try:
+                host = clean_host(lines[-1] if lines else "")
+            except ValueError:
+                host = None
+            if not host:
+                raise ValueError(f"the last output line of {name}'s up command is not an ssh host. Its machine "
+                                 f"may be running and costing money: run {down}, then fix the command")
+            update_place(name, host=host)
+        say(f"waiting for {host} to answer over ssh")
+        end = time.monotonic() + PLACE_WAIT
+        while True:
+            try:
+                on_host(host, "exit 0", timeout=20)
+                return host
+            except ValueError as exc:
+                if "Host key verification failed" in str(exc):
+                    raise ValueError(f"{name} is up, but its host key is not known here: run `ssh {host}` once "
+                                     f"to accept it. It may be costing money until {down}") from None
+                if time.monotonic() >= end:
+                    raise ValueError(f"{name} may be up and costing money, but {exc}. Run {down}, then "
+                                     f"`gray subagents places up {name}`") from None
+            time.sleep(3)
+
+
+def place_down(name):
+    find_place(name)
+    with place_lock(name):
+        place = find_place(name)
+        if not place.get("up"):
+            raise ValueError(f"{name} has no up command, so there is nothing to switch off")
+        if place.get("down"):
+            say(f"stopping {name}: {place['down']}")
+            code = subprocess.run(place["down"], shell=True, stdin=subprocess.DEVNULL, stdout=sys.stderr).returncode
+            if code:
+                raise ValueError(f"the down command of {name} failed (exit {code}): it may still be running and "
+                                 "costing money. If it is already gone, remove the place and add it again")
+        update_place(name, host=None, up_since=None, up_failed=None)
+        return (f"{name} is down" if place.get("down") else
+                f"{name} has no down command: switch the machine off yourself. It is recorded as off")
+
+
+def start_place(rid, name):
+    """`places up` for a run, in its own process so that a stop ends the wait
+    but never cuts the user's command short. -> host, or None when stopping."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--places", "up", name],
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=err, **_spawn_kwargs())
+        while proc.poll() is None:
+            if read_job(rid)["status"] == "stopping":
+                return None
+            time.sleep(.2)
+        out.seek(0)
+        err.seek(0)
+        host = out.read().decode("utf-8", "replace").strip()
+        if proc.returncode or not host:
+            said = err.read().decode("utf-8", "replace").strip().splitlines()
+            raise ValueError(said[-1] if said else f"{name} did not start")
+        return host
+
+
+def add_place(args):
+    if not PLACE_NAME.fullmatch(args.name) or args.name == "local":
+        raise ValueError("a place name uses letters, digits, '.', '_' and '-', and is not 'local'")
+    if bool(args.host) == bool(args.up):
+        raise ValueError("give either a HOST or --up CMD")
+    if args.down and not args.up:
+        raise ValueError("--down needs --up")
+    place = {"host": clean_host(args.host), "dir": clean_host_cwd(args.dir)}
+    if args.host and not place["host"]:
+        raise ValueError("'local' is always this computer and needs no place")
+    if args.up:
+        place["up"] = args.up
+    if args.down:
+        place["down"] = args.down
+    with edit_places() as data:
+        if args.name in data["places"]:
+            raise ValueError(f"{args.name} already exists; remove it first to change it")
+        data["places"][args.name] = place
+    return f"added {args.name}; test it with `gray subagents places check {args.name}`"
+
+
+def remove_place(name):
+    with edit_places() as data:
+        place = data["places"].pop(name, None)
+        if place is None:
+            raise ValueError(f"no place is named '{name}'")
+        text = f"removed {name}"
+        if data["default"] == name:
+            data["default"] = None
+            text += "; new runs are on this computer again"
+    if place.get("up_since"):
+        text += "\nits machine may still be running and costing money" + (
+            f"; this was its down command: {place['down']}" if place.get("down") else "")
+    return text
+
+
+def default_place(name):
+    with edit_places() as data:
+        if name == "local":
+            data["default"] = None
+            return "new runs are on this computer"
+        if name not in data["places"]:
+            raise ValueError(f"no place is named '{name}'")
+        data["default"] = name
+        return f"new runs are on {name} unless they name a host, a folder here or a worktree" + (
+            "; a run switches it on when it is off, and you pay for it" if data["places"][name].get("up") else "")
+
+
+def gray_version(host):
+    return (on_host(host, HOST_FIND + "exec gray --version", timeout=20).split() or ["?"])[-1]
+
+
+def list_places():
+    default, places = load_places()
+    if not places:
+        return ("no places yet; runs are on this computer\n"
+                "add one: gray subagents places add NAME HOST, or add NAME --up CMD --down CMD")
+
+    def row(name, place):
+        host = place.get("host")
+        if not host:
+            state = "its start did not finish" if place.get("up_since") else "off"
+        else:
+            try:
+                state = f"reachable, Gray {gray_version(host)}"
+            except ValueError as exc:
+                state = str(exc)
+        if place.get("up_since"):
+            since = time.strftime("%Y-%m-%d %H:%M", time.localtime(place["up_since"]))
+            state += f"; switched on {since}, may be costing money"
+        return f"{name}{' (default)' if name == default else ''}: {host or '-'} {place.get('dir') or '~'} — {state}"
+
+    with ThreadPoolExecutor(8) as pool:
+        rows = list(pool.map(row, places, places.values()))
+    return "\n".join([*rows, "default: " + (default or "local (this computer)")])
+
+
+def check_place(name):
+    """-> (report, ok): the first failure, with the one command that fixes it."""
+    place = find_place(name)
+    host, folder = place.get("host"), place.get("dir") or "~"
+    if not host:
+        return f"FAIL {name} is off\n  fix: gray subagents places up {name}", False
+    ssh, done = f"ssh {shlex.quote(host)}", []
+
+    def failed(problem, fix):
+        return "\n".join([*done, f"FAIL {problem}", f"  fix: {fix}"]), False
+
+    try:
+        on_host(host, "exit 0", timeout=20)
+    except ValueError as exc:
+        if "Host key verification failed" in str(exc):
+            return failed("its host key is not known here", ssh)
+        if "Permission denied" in str(exc):
+            return failed("it refuses your ssh key", f"ssh-copy-id {shlex.quote(host)}")
+        if place.get("up"):
+            return failed(str(exc), f"gray subagents places down {name} && gray subagents places up {name}")
+        return failed(str(exc), f"ssh -v {shlex.quote(host)}")
+    done.append("ok   ssh answers without a prompt")
+    try:
+        done.append(f"ok   Gray {gray_version(host)}")
+        live = host_providers(host)
+    except ValueError as exc:
+        if "not installed" in str(exc):
+            return failed(str(exc), f"{ssh} '{INSTALL}'")
+        return failed(str(exc), f"{ssh} -t 'PATH=\"$PATH:$HOME/.local/bin\" gray update'")
+    if not live:
+        return failed("no model is connected", f"gray machines {shlex.quote(host)}    then /models")
+    done.append("ok   models from " + ", ".join(p["name"] for p in live)
+                + " (listed there; sign-ins are proved only by a run)")
+    try:
+        on_host(host, 'case $1 in "~") d=$HOME ;; "~/"*) d=$HOME/${1#??} ;; *) d=$1 ;; esac; cd -- "$d"',
+                folder, timeout=20)
+    except ValueError:
+        return failed(f"its folder {folder} does not exist", f"{ssh}    then create {folder}")
+    done.append(f"ok   folder {folder}")
+    return "\n".join(done), True
+
+
+def places_cli(argv):
+    parser = argparse.ArgumentParser(prog="gray subagents places", description=(
+        "Name the computers subagents can run on. Without a command, list them."))
+    subs = parser.add_subparsers(dest="verb", metavar="COMMAND")
+    add = subs.add_parser("add", help="add a computer, or a machine switched on by your own command")
+    add.add_argument("name")
+    add.add_argument("host", nargs="?", help="ssh alias or user@host")
+    add.add_argument("--up", metavar="CMD", help="command that starts the machine; its last output line is the ssh host")
+    add.add_argument("--down", metavar="CMD", help="command that stops it")
+    add.add_argument("--dir", help="starting folder there (default: its home); quote a leading ~")
+    for verb, text in (("remove", "forget a place"), ("default", "run new subagents on NAME, or 'local'"),
+                       ("check", "test ssh, Gray, models and folder; print the fix for a failure"),
+                       ("up", "start a machine (you pay for it) and print its ssh host"),
+                       ("down", "stop a machine")):
+        subs.add_parser(verb, help=text).add_argument("name")
+    args = parser.parse_args(argv)
+    if args.verb is None:
+        print(list_places())
+    elif args.verb == "check":
+        text, ok = check_place(args.name)
+        print(text)
+        return 0 if ok else 1
+    else:
+        print({"add": lambda: add_place(args), "remove": lambda: remove_place(args.name),
+               "default": lambda: default_place(args.name), "up": lambda: place_up(args.name),
+               "down": lambda: place_down(args.name)}[args.verb]())
+    return 0
+
+
 def sh_quote(text):
     return "'" + str(text).replace("'", "'\"'\"'").replace("\\", "'\"\\\\\"'") + "'"
 
@@ -1850,6 +2187,8 @@ def job_view(job):
     view["child_session"] = job.get("child_session", "")
     if job.get("host"):
         view["host"] = job["host"]
+    if job.get("place"):
+        view["place"] = job["place"]
     view["steer_queue"] = len(job.get("steer_queue") or [])
     view["phases"] = len(job.get("phases") or [])
     queue = f" · {view['steer_queue']} steered" if view["steer_queue"] else ""
@@ -1866,7 +2205,7 @@ def job_view(job):
             stats += ", no writes" if not writes else f", {writes} writes"
     head = " · ".join(x for x in (job.get("model", ""),
                                   f"ctx {job['context']}" if job.get("context") else "",
-                                  f"on {job['host']}" if job.get("host") else "") if x)
+                                  f"on {where_job(job)}" if where_job(job) else "") if x)
     model = f" <{head}>" if head else ""
     wt = f"\n{job['worktree_note']}" if job.get("worktree_note") else ""
     result = job.get("result", "")
@@ -1900,7 +2239,7 @@ def status_job(rid=None, sid="", all_runs=False):
     def line(j):
         head = " · ".join(x for x in (j.get("model", ""),
                                      f"ctx {j['context']}" if j.get("context") else "",
-                                     f"on {j['host']}" if j.get("host") else "") if x)
+                                     f"on {where_job(j)}" if where_job(j) else "") if x)
         return (f"{run_handle(j)} [{j['status']}{write_flag(j)}]"
                 f"{f' <{head}>' if head else ''}: {j['task'][:100]}")
     keys = ("run_id", "name", "status", "created", "model", "effort", "context")
@@ -2246,7 +2585,10 @@ def spawn_jobs(args, session):
         # GRAY_MODEL in our env. It must route like an explicit --model: left
         # in the inherited env, a 'plugin:auth/model' spec reached the child
         # unsplit and was sent to the parent's provider as a model id (404).
-        host = clean_host(first_set(item.get("host"), args.get("host")))
+        isolation = clean_isolation(first_set(item.get("isolation"), args.get("isolation")))
+        folder = first_set(item.get("cwd"), args.get("cwd"))
+        place, host, place_dir, up = pick_place(first_set(item.get("host"), args.get("host")),
+                                                folder, isolation)
         if host:
             model = clean_model(first_set(item.get("model"), args.get("model"),
                                           os.environ.get("GRAY_MODEL") or None))
@@ -2264,11 +2606,9 @@ def spawn_jobs(args, session):
         effort = clean_effort(first_set(item.get("effort"), args.get("effort")))
         tools = clean_tools(first_set(item.get("tools"), args.get("tools")))
         approve = clean_tools(first_set(item.get("approve"), args.get("approve")))
-        isolation = clean_isolation(first_set(item.get("isolation"), args.get("isolation")))
         if host and isolation:
-            raise ValueError(f"{at}isolation: worktree works only on this computer, not with host {host}")
-        folder = first_set(item.get("cwd"), args.get("cwd"))
-        host_cwd = clean_host_cwd(folder) if host else ""
+            raise ValueError(f"{at}isolation: worktree works only on this computer, not with host {place or host}")
+        host_cwd = clean_host_cwd(first_set(folder, place_dir)) if host else ""
         base = cwd if host else clean_cwd(first_set(folder, cwd))
         if isolation == "worktree" and not is_git_repo(base):
             raise ValueError(f"{at}isolation: worktree needs a git repo — {base} is not one"
@@ -2286,8 +2626,10 @@ def spawn_jobs(args, session):
                              context=context, tools=tools,
                              approve=approve, isolation=isolation, timeout=timeout,
                              max_phases=max_phases, cwd=base,
-                             on={"host": host, "host_cwd": host_cwd,
-                                 "prefer": own_provider()} if host else {}))
+                             on={**({"place": place} if place else {}),
+                                 **({"up": True} if up else {}),
+                                 **({"host": host, "host_cwd": host_cwd,
+                                     "prefer": own_provider()} if host else {})}))
     # Materialize outside the registry lock: uuids, narrowing plans (a
     # subprocess), worktrees (git) — no other run should wait on them.
     worktrees = []
@@ -2395,7 +2737,7 @@ def spawn_jobs(args, session):
     later = [j for j in records if j["status"] == QUEUED]
     def handle(j):
         arrow = f" → {j['provider_label']}" if j.get("provider_label") else ""
-        where = f" on {j['host']}" if j.get("host") else ""
+        where = f" on {where_job(j)}" if where_job(j) else ""
         return f"{j['name']} [{j['run_id'][:8]}]{arrow}{where}"
 
     parts = []
@@ -2836,6 +3178,25 @@ def run_phase(rid, prompt, resume_sid, job):
     binary, timeout, host = job["binary"], job["timeout"], job.get("host")
     if not host:
         lower_priority()
+    if host and job.get("up"):
+        try:
+            with registry():
+                cur = read_job(rid)
+                cur["activity"] = f"switching on {job['place']}"
+                write_job(cur)
+            host = start_place(rid, job["place"])
+        except ValueError as exc:
+            return "failed", str(exc), "", 0, 0
+        with registry():
+            job = read_job(rid)
+            if host is None:
+                job["stop_note"] = (f"{job['place']} may be up and costing money: "
+                                    f"gray subagents places down {job['place']}")
+            else:
+                job["host"] = host
+            write_job(job)
+        if host is None:
+            return "stopped", "stopped by request", "", 0, 0
     if host and job.get("model") and not job.get("routed"):
         try:
             with registry():
@@ -3381,6 +3742,8 @@ def main():
     if sys.argv[1:2] == ["--supervise"] and len(sys.argv) == 3:
         supervise(sys.argv[2])
         return
+    if sys.argv[1:2] == ["--places"]:
+        sys.exit(places_cli(sys.argv[2:]))
     if sys.argv[1:]:
         raise ValueError("usage: mod")
     for line in sys.stdin:

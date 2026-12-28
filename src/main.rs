@@ -76,8 +76,8 @@ enum Action {
         /// from with --isolation. Defaults to this session's cwd.
         #[arg(long)]
         cwd: Option<String>,
-        /// Run the whole child on another computer over ssh: an ssh alias or
-        /// user@host. It uses the Gray and sign-ins there, and --cwd is a
+        /// Run the whole child on another computer over ssh: a place from
+        /// `gray subagents places`, an ssh alias or user@host, or 'local'. It uses the Gray and sign-ins there, and --cwd is a
         /// folder there (default: the home folder).
         #[arg(long)]
         host: Option<String>,
@@ -93,6 +93,13 @@ enum Action {
         message: Vec<String>,
         #[arg(long, value_name = "PATH", help = "Attach a file (repeatable)")]
         attach: Vec<PathBuf>,
+    },
+    /// Name the computers runs can be sent to with --host: list, add, remove,
+    /// default, check, up and down.
+    #[command(disable_help_flag = true)]
+    Places {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     #[command(hide = true)]
     Entries {
@@ -284,6 +291,22 @@ fn idle_context(args: &Value) -> Result<bool> {
 }
 // Retain the tested Python process supervisor while the UI/CLI is native Rust.
 // Embedded source makes the installed executable independent of the source tree.
+/// The embedded supervisor script, written out once per version.
+fn runtime() -> Result<PathBuf> {
+    let dir = home()?.join("subagents/runtime");
+    std::fs::create_dir_all(&dir)?;
+    let embedded: &[u8] = include_bytes!("../mod");
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in embedded {
+        digest ^= u64::from(*byte);
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let runtime = dir.join(format!("supervisor-{digest:016x}.py"));
+    if !runtime.exists() {
+        write_atomic(&runtime, embedded)?;
+    }
+    Ok(runtime)
+}
 pub(crate) fn backend(
     action: &str,
     args: Value,
@@ -317,18 +340,7 @@ pub(crate) fn backend(
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let dir = home()?.join("subagents/runtime");
-    std::fs::create_dir_all(&dir)?;
-    let embedded: &[u8] = include_bytes!("../mod");
-    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in embedded {
-        digest ^= u64::from(*byte);
-        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let runtime = dir.join(format!("supervisor-{digest:016x}.py"));
-    if !runtime.exists() {
-        write_atomic(&runtime, embedded)?;
-    }
+    let runtime = runtime()?;
     let mut cmd = Command::new(python_program());
     // gray-narrow is folded into this binary: default GRAY_NARROW_BIN to
     // ourselves so `run --tools` works without a separate install.
@@ -424,7 +436,7 @@ pub(crate) fn backend(
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 fn manifest() -> Value {
-    let mut m = json!({"name":"subagents","version":env!("CARGO_PKG_VERSION"),"protocol":"1.1","widget":true,"tools":[],"capabilities":["widget.override","host.say"],"completion":[{"arg":"run","description":"start a named subagent run"},{"arg":"status","description":"list this session's runs, or show one"},{"arg":"view","description":"transcript tail of a run"},{"arg":"steer","description":"message a run; resumes a finished one"},{"arg":"stop","description":"cancel a run, or all of this session's"},{"arg":"settings","description":"default model, effort, context, concurrency"}],"commands":["/subagents"],"command_descriptions":{"/subagents":"launch and manage subagents"},"hooks":["prompt/context","tool/before"],"subcommands":["subagents"],"turn_local":{"/subagents":["","status","view"]}});
+    let mut m = json!({"name":"subagents","version":env!("CARGO_PKG_VERSION"),"protocol":"1.1","widget":true,"tools":[],"capabilities":["widget.override","host.say"],"completion":[{"arg":"run","description":"start a named subagent run"},{"arg":"status","description":"list this session's runs, or show one"},{"arg":"view","description":"transcript tail of a run"},{"arg":"steer","description":"message a run; resumes a finished one"},{"arg":"stop","description":"cancel a run, or all of this session's"},{"arg":"places","description":"computers runs can be sent to"},{"arg":"settings","description":"default model, effort, context, concurrency"}],"commands":["/subagents"],"command_descriptions":{"/subagents":"launch and manage subagents"},"hooks":["prompt/context","tool/before"],"subcommands":["subagents"],"turn_local":{"/subagents":["","status","view"]}});
     // Folded-in surfaces ride this manifest too: gray-narrow's tools
     // (narrow_delegate) plus the subagent_* model-facing tools.
     let mut tools: Vec<Value> = narrow::manifest_narrow()
@@ -535,7 +547,11 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
         });
         for job in jobs {
             let status = job["status"].as_str().unwrap_or("lost");
-            let host = job["host"].as_str().unwrap_or("");
+            let host = job["host"]
+                .as_str()
+                .filter(|h| !h.is_empty())
+                .map(|h| job["place"].as_str().unwrap_or(h))
+                .unwrap_or("");
             let active = matches!(status, "running" | "stopping" | "waiting");
             // A queued run holds no slot and has no `finished` stamp yet, so it
             // is live for the stale-row filter as well.
@@ -1656,11 +1672,24 @@ pub(crate) fn resolve_model(spec: &str) -> Result<String> {
     model_catalog::resolve_model(spec, &home()?)
 }
 
+/// Whether runs go to another computer unless they say otherwise.
+fn default_is_remote() -> bool {
+    let places = || -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(home().ok()?.join("places.json")).ok()?).ok()
+    };
+    places().is_some_and(|p| {
+        p["default"]
+            .as_str()
+            .is_some_and(|d| !matches!(d, "" | "local"))
+    })
+}
+
 /// A run on another computer resolves its model there, from the catalog of the
-/// Gray it runs on.
+/// Gray it runs on. With a remote default the supervisor decides where it runs.
 pub(crate) fn model_for(spec: &str, host: Option<&str>) -> Result<String> {
     match host {
         Some(host) if host != "local" => Ok(spec.to_string()),
+        None if default_is_remote() => Ok(spec.to_string()),
         _ => resolve_model(spec),
     }
 }
@@ -1715,8 +1744,24 @@ fn entries_json(all: bool) -> Result<Value> {
     Ok(json!({"entries": rows}))
 }
 
+fn places(args: &[String]) -> Result<Command> {
+    let mut cmd = Command::new(python_program());
+    cmd.arg(runtime()?).arg("--places").args(args);
+    cmd.env("GRAY_HOME", home()?);
+    Ok(cmd)
+}
+
 fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
     match action {
+        Action::Places { args } => {
+            anyhow::ensure!(
+                args.first().is_none_or(|a| a != "up"),
+                "starting a machine takes minutes: run `gray subagents places up NAME` in a terminal"
+            );
+            let out = places(&args)?.stdin(Stdio::null()).output()?;
+            let text = [out.stdout, out.stderr].concat();
+            Ok(json!({"text": String::from_utf8_lossy(&text)}))
+        }
         Action::Settings {
             model,
             effort,
@@ -2027,7 +2072,7 @@ fn sidecar() -> Result<()> {
 fn preprocess(mut argv: Vec<String>) -> Vec<String> {
     const VERBS: &[&str] = &[
         "settings", "run", "steer", "status", "view", "stop", "widget", "manifest", "menu", "open",
-        "entries", "help",
+        "entries", "help", "places",
     ];
     if argv.len() == 2 && !argv[1].starts_with('-') && !VERBS.contains(&argv[1].as_str()) {
         argv.insert(1, "open".to_string());
@@ -2130,6 +2175,10 @@ fn main() -> Result<()> {
     let action = cli
         .command
         .or_else(|| (!stdin_is_pipe()).then_some(Action::Menu));
+    if let Some(Action::Places { args }) = &action {
+        let status = places(args)?.status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
     if let Some(action) = action {
         print_out(&execute(action, None)?)
     } else {

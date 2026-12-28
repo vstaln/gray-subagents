@@ -56,6 +56,28 @@ any later session can inspect, steer, or stop them.
   attachments are refused. Status, view, steer and stop work as usual, and a
   finished run resumes on the same host. Stopping the run or losing the link
   ends the remote processes; a silently dead link ends them within 3 minutes.
+- `gray subagents places` names those computers, in `$GRAY_HOME/places.json`.
+  `--host` takes a place name, and `places default NAME` sends every run there
+  except one that names `local`, a folder that exists here or a worktree.
+  Without a default, runs stay on this computer.
+
+  ```sh
+  # a computer you can already ssh to
+  gray subagents places add studio me@studio --dir '~/work'
+  gray subagents places check studio
+  gray subagents run --host studio 'Run the test suite'
+
+  # a cloud machine, switched on by your own commands
+  gray subagents places add gpu --up './gpu-start.sh' --down './gpu-stop.sh'
+  gray subagents run --host gpu 'Train the small model'
+  gray subagents places down gpu
+  ```
+
+  `up` is any shell command that starts a machine and prints its ssh host as
+  its last line. **You pay for what you start:** `places up`, or a run sent to
+  that place, starts it, and nothing stops it except `places down`. The list
+  marks a machine that may be costing money. Host keys, Gray and sign-ins are
+  yours to set up there; `places check` prints the command for whatever is missing.
 - A timed-out run reports marked partial output and stays steerable —
   `steer NAME 'continue'` resumes where it stopped.
 - `view [NAME]` prints a run's transcript tail; bare `view` shows the latest run.

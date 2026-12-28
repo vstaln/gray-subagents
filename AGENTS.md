@@ -13,6 +13,7 @@ gray subagents status [ID]
 gray subagents view [ID] [--lines N]
 gray subagents steer ID [--attach PATH]... 'follow-up'
 gray subagents stop ID
+gray subagents places [add|remove|default|check|up|down] ...
 gray subagents settings [--model PROVIDER/MODEL] [--effort LEVEL]
     [--context CTX] [--max-running N]
 ```
@@ -37,11 +38,15 @@ gray subagents settings [--model PROVIDER/MODEL] [--effort LEVEL]
   once, or per item in `tasks`); both default to this session's cwd. A
   worktree over a non-repo base fails before the run starts instead of
   running in place.
-- `--host HOST` (ssh alias or user@host; `host` on `subagent_spawn`, once or
+- `--host HOST` (a place name, ssh alias or user@host; `host` on `subagent_spawn`, once or
   per item in `tasks`) runs the whole child on another computer with the
   Gray, sign-ins and models there. `cwd` is then a folder there (default: its
   home); isolation and attachments do not apply. A model that is not
   available there fails and lists what is.
+- `gray subagents places` lists named computers. A default place takes every
+  run that names no `host`, no `cwd` that exists here and no isolation; `host`
+  `local` is this computer. A place with an `up` command is a machine the user
+  pays for: a run sent there starts it, and only `places down NAME` stops it.
 - No time cap unless `timeout` (seconds) is passed to the subagent tool or
   GRAY_SUBAGENTS_TIMEOUT_SECS is set; a timed-out run reports partial output
   and stays steerable. Children cannot spawn subagents.
