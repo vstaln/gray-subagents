@@ -3826,11 +3826,13 @@ def supervise(rid):
             pass
         settled = True
 
-    parked = False
+    parked, seen = False, {}
     try:
         while True:
             if parked:
-                time.sleep(.4)
+                until = time.monotonic() + REREAD_SECS
+                while time.monotonic() < until and all(job_stamp(r) == s for r, s in seen.items()):
+                    time.sleep(IDLE_WAIT)
             with registry():
                 job = read_job(rid)
                 if job["status"] == "stopping":
@@ -3859,6 +3861,7 @@ def supervise(rid):
                             if not parked:
                                 start_queued()
                         parked = True
+                        seen = {r: job_stamp(r) for r in [rid, *(c["run_id"] for c in mine)]}
                         if any(c["status"] in ACTIVE and c.get("supervisor_birth")
                                and identity(c.get("supervisor_pid")) != c["supervisor_birth"]
                                for c in busy):
