@@ -908,22 +908,26 @@ def spawn_supervisor(rid, admitted=None):
     return proc, birth
 
 
-def sweep(jobs=None):
+def sweep(jobs=None, gc=True):
     """Caller holds registry(). Marks runs whose supervisor died as lost, then
     lets queued runs take the slots that frees."""
     for proc in SUPERVISORS[:]:
         if proc.poll() is not None:
             SUPERVISORS.remove(proc)
-    for job in all_jobs() if jobs is None else jobs:
+    loaded = jobs is None
+    if loaded:
+        jobs = all_jobs()
+    for job in jobs:
         if job["status"] in ACTIVE and job.get("supervisor_birth") \
                 and identity(job.get("supervisor_pid")) != job["supervisor_birth"]:
             kill_orphan(job)
             job.update(status="lost", error="supervisor exited before recording a result", finished=time.time())
             write_job(job)
             log_event(job["run_id"], "lost", reason="supervisor_exit")
-    if jobs is None:
-        gc_worktrees()
+    if loaded and gc:
+        gc_worktrees(jobs)
     start_queued(jobs)
+    return jobs
 
 
 def start_queued(jobs=None):
@@ -1330,19 +1334,27 @@ def keyed_builtin_provider(head):
     return None
 
 
+_CONNECTED_PROVIDERS_CACHE = None
+
+
 def connected_providers():
     """[(id, name, {lowercased id: id})] for each connected provider that is
     not a plugin, as `gray --dump-models` lists them; [] when it cannot say."""
+    global _CONNECTED_PROVIDERS_CACHE
     binary = shutil.which(os.environ.get("GRAY_SUBAGENTS_BIN") or "gray")
     if not binary:
         return []
+    if _CONNECTED_PROVIDERS_CACHE is not None and _CONNECTED_PROVIDERS_CACHE[0] == binary:
+        return _CONNECTED_PROVIDERS_CACHE[1]
     try:
         out = subprocess.run([binary, "--dump-models"], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
         rows = json.loads(out.stdout)["providers"]
-        return [(p["id"], p.get("name") or p["id"],
-                 {m["id"].lower(): m["id"] for m in p.get("models") or []})
-                for p in rows if p.get("connected") and p.get("kind") != "plugin"]
+        result = [(p["id"], p.get("name") or p["id"],
+                   {m["id"].lower(): m["id"] for m in p.get("models") or []})
+                  for p in rows if p.get("connected") and p.get("kind") != "plugin"]
+        _CONNECTED_PROVIDERS_CACHE = (binary, result)
+        return result
     except (OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.SubprocessError):
         return []
@@ -2505,7 +2517,7 @@ def cleanup_worktree(job):
     return note
 
 
-GC_STAMP_AGE = float(os.environ.get("GRAY_SUBAGENTS_GC_SECS") or "30")
+GC_STAMP_AGE = float(os.environ.get("GRAY_SUBAGENTS_GC_SECS") or "300")
 
 
 def _claimed_dir(d):
@@ -2522,7 +2534,7 @@ def _claimed_dir(d):
     return str(Path(common.stdout.strip()).resolve().parent), head.stdout.strip()
 
 
-def gc_worktrees():
+def gc_worktrees(jobs=None):
     """Second-chance pass behind cleanup_worktree: terminal runs' kept trees
     get re-checked (a branch that merged since is no longer unmergeable),
     worktrees/ dirs no run claims get the same provable-empty test, and
@@ -2536,11 +2548,13 @@ def gc_worktrees():
         stamp.touch()
     except OSError:
         pass
-    jobs = all_jobs()
+    if jobs is None:
+        jobs = all_jobs()
     claimed_dirs = {str(Path(j["worktree"]).resolve()) for j in jobs if j.get("worktree")}
     claimed_branches = {(str(Path(j.get("cwd") or "/").resolve()), j["branch"])
                         for j in jobs if j.get("branch")}
-    repos = {str(Path(j["cwd"]).resolve()) for j in jobs if j.get("cwd")}
+    repos = {str(Path(j["cwd"]).resolve()) for j in jobs
+             if j.get("cwd") and (j.get("worktree") or j.get("branch") or j.get("isolation") == "worktree")}
     for job in jobs:
         if job["status"] in LIVE or not (job.get("worktree") or job.get("branch")):
             continue
@@ -2724,8 +2738,7 @@ def spawn_jobs(args, session):
         raise
     started, ahead = [], {}
     with registry():
-        sweep()  # lost runs free slots; queued runs take them first, FIFO
-        jobs = all_jobs()
+        jobs = sweep(gc=False)
         if me is not None:
             me = read_job(me["run_id"])
             if me["status"] not in LIVE or me["status"] == "stopping":
