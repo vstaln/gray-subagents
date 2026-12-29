@@ -186,6 +186,8 @@ MANIFEST = {
 # signalling a reused PID. A detached supervisor owns each child and its pipes.
 # ---------------------------------------------------------------------------
 OUTPUT_LIMIT = 256 * 1024
+IDLE_WAIT = 0.2
+REREAD_SECS = 5
 CONTENT_LIMIT = 40000
 ACTIVE = {"running", "stopping", "waiting"}
 QUEUED = "queued"  # admitted over the running cap; holds no slot until one frees
@@ -613,6 +615,14 @@ def read_job(rid):
     return job
 
 
+def job_stamp(rid):
+    try:
+        found = job_path(rid).stat()
+    except OSError:
+        return None
+    return found.st_ino, found.st_mtime_ns, found.st_size
+
+
 def write_job(job):
     # All writers hold the registry lock; rename never exposes partial JSON.
     path = job_path(job["run_id"])
@@ -636,8 +646,11 @@ def write_job(job):
 
 
 def all_jobs():
-    return sorted((read_job(p.stem) for p in runs_dir().glob("*.json")),
-                  key=lambda job: job["created"], reverse=True)
+    jobs = []
+    for path in runs_dir().glob("*.json"):
+        with contextlib.suppress(OSError, ValueError):
+            jobs.append(read_job(path.stem))
+    return sorted(jobs, key=lambda job: job["created"], reverse=True)
 
 
 def identity(pid):
@@ -2543,7 +2556,7 @@ def gc_worktrees():
     except OSError:
         orphans = []
     for d in orphans:
-        if str(d.resolve()) in claimed_dirs:
+        if str(d.resolve()) in claimed_dirs or (runs_dir() / f"{d.name}.json").exists():
             continue
         try:
             # A spawn creates the tree before its run record lands — a dir
@@ -2965,7 +2978,7 @@ def roster(sid, jobs):
             " name=\u2026 instead of spawning a new one):\n" + "\n".join(r[1] for r in rows))
 
 
-def completion_notices(cwd, sid="", with_roster=True):
+def completion_notices(cwd, sid="", with_roster=True, runs=None):
     if os.environ.get("GRAY_SUBAGENTS_ACTIVE"):
         me = self_run()
         return team_text(me) if me and with_roster else ""
@@ -2975,7 +2988,9 @@ def completion_notices(cwd, sid="", with_roster=True):
     cwd = str(Path(cwd or os.getcwd()).resolve())
     lines, size = [], 0
     with registry():
-        jobs = all_jobs()
+        jobs = all_jobs() if runs is None else sorted(
+            (read_job(rid) for rid in runs if job_path(rid).is_file()),
+            key=lambda job: job["created"], reverse=True)
         sweep(jobs)
         for job in reversed(jobs):
             # A finished run reports back to the session that spawned it.
@@ -3003,14 +3018,15 @@ def completion_notices(cwd, sid="", with_roster=True):
     return out
 
 
-def adopt_runs(source, sid):
-    if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s or "") for s in (source, sid)) or source == sid:
+def adopt_runs(source, sid, before_ms):
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s or "") for s in (source, sid)) or source == sid \
+            or not isinstance(before_ms, (int, float)):
         return {"done": True, "adopted": 0}
     with registry():
-        if session_live(source):
-            return {"done": False, "adopted": 0}
         adopted = 0
         for job in all_jobs():
+            if job.get("created", 0) * 1000 >= before_ms:
+                continue
             if job.get("team") == source:
                 job["team"] = sid
                 write_job(job)
@@ -3023,14 +3039,15 @@ def adopt_runs(source, sid):
         old_inbox = home() / "cron" / "inbox" / source
         for path in sorted(old_inbox.glob("*.json")) if old_inbox.is_dir() else []:
             try:
-                name = json.loads(path.read_text(encoding="utf-8")).get("name") or ""
-                if not name.startswith("subagent/"):
+                report = json.loads(path.read_text(encoding="utf-8"))
+                started_ms = int(path.name.split("-")[0]) - report.get("elapsed_ms", 0)
+                if not (report.get("name") or "").startswith("subagent/") or started_ms >= before_ms:
                     continue
                 inbox = home() / "cron" / "inbox" / sid
                 inbox.mkdir(parents=True, exist_ok=True)
                 os.replace(path, inbox / path.name)
                 adopted += 1
-            except (OSError, ValueError, AttributeError):
+            except (OSError, ValueError, AttributeError, TypeError):
                 continue
     return {"done": True, "adopted": adopted}
 
@@ -3574,17 +3591,8 @@ def run_phase(rid, prompt, resume_sid, job):
 
         threading.Thread(target=read_output, daemon=True).start()
         stdout_eof = False
-        beat = time.monotonic()
-        while True:
-            if not host and time.monotonic() - lowered >= AUTOGROUP_EVERY:
-                lowered = time.monotonic()
-                if not lower_priority(proc.pid):
-                    lowered -= AUTOGROUP_EVERY - .2
-            if host and time.monotonic() - beat >= HOST_BEAT:
-                beat = time.monotonic()
-                with contextlib.suppress(OSError, ValueError):
-                    proc.stdin.write(b"\n")
-                    proc.stdin.flush()
+
+        def sync():
             with registry():
                 job = read_job(rid)
                 stopping = job["status"] == "stopping"
@@ -3608,9 +3616,10 @@ def run_phase(rid, prompt, resume_sid, job):
                     if job["status"] != "waiting":
                         job["status"] = "waiting"
                         log_event(rid, "waiting", resume_at=quota_reset)
+                        changed = True
                     if job.get("quota_reset") != quota_reset:
                         job["quota_reset"] = quota_reset
-                    changed = True
+                        changed = True
                 elif not quota_reset and job["status"] == "waiting":
                     job["status"] = "running"
                     job["quota_reset"] = None
@@ -3632,6 +3641,24 @@ def run_phase(rid, prompt, resume_sid, job):
                         log_event(rid, "steer_delivered", message=dig(message))
                 if changed:
                     write_job(job)
+            return stopping
+
+        beat = time.monotonic()
+        heard, seen, reread_at = True, None, 0.0
+        while True:
+            if not host and time.monotonic() - lowered >= AUTOGROUP_EVERY:
+                lowered = time.monotonic()
+                if not lower_priority(proc.pid):
+                    lowered -= AUTOGROUP_EVERY - .2
+            if host and time.monotonic() - beat >= HOST_BEAT:
+                beat = time.monotonic()
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdin.write(b"\n")
+                    proc.stdin.flush()
+            stopping, stamp = False, job_stamp(rid)
+            if heard or stamp is None or stamp != seen or time.monotonic() >= reread_at:
+                stopping = sync()
+                seen, reread_at = stamp, time.monotonic() + REREAD_SECS
             if stopping:
                 # The run reads as stopped only once its tree is gone: TERM,
                 # then KILL after STOP_GRACE. A survivor is named, not hidden.
@@ -3664,9 +3691,10 @@ def run_phase(rid, prompt, resume_sid, job):
                 status, error = "timeout", f"timed out after {timeout:g}s; side effects may already have occurred"
                 break
             try:
-                chunk = output.get(timeout=.05)
+                chunk = output.get(timeout=.05 if stdout_eof else IDLE_WAIT)
             except queue.Empty:
                 chunk = None
+            heard = chunk is not None
             if chunk is eof:
                 stdout_eof = True
             elif chunk is not None:

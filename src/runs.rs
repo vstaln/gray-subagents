@@ -7,11 +7,14 @@ use std::time::UNIX_EPOCH;
 const VERSION: &str = "gray-subagent-runs 2";
 const WORTH_SAVING: usize = 16;
 const STALE_SECS: u64 = 300;
-const KEEP: [&str; 22] = [
+const KEEP: [&str; 25] = [
     "status",
     "child_pid",
     "child_birth",
     "session_id",
+    "supervisor_pid",
+    "supervisor_birth",
+    "noticed",
     "cwd",
     "created",
     "finished",
@@ -36,7 +39,7 @@ const KEEP: [&str; 22] = [
 /// by file time and size, because parsing thousands of old records again on
 /// each refresh took most of a second.
 pub(crate) fn rows(dir: &Path) -> Result<Vec<Value>> {
-    let index = dir.with_file_name("runs-index");
+    let index = dir.with_file_name("runs-index-2");
     let text = std::fs::read_to_string(&index).unwrap_or_default();
     let mut lines = text.lines();
     let mut known = HashMap::new();
@@ -56,7 +59,9 @@ pub(crate) fn rows(dir: &Path) -> Result<Vec<Value>> {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let meta = entry.metadata()?;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
         let time = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
         let name = entry.file_name();
         let key = format!("{}:{time}:{}", name.to_string_lossy(), meta.len());
@@ -68,7 +73,12 @@ pub(crate) fn rows(dir: &Path) -> Result<Vec<Value>> {
             out.push(job);
             continue;
         }
-        let job: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let Some(job) = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        else {
+            continue;
+        };
         let status = job["status"].as_str().unwrap_or("lost");
         let row = slim(&job);
         if !matches!(status, "running" | "stopping" | "waiting" | "queued") {

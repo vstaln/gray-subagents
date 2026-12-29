@@ -114,6 +114,9 @@ enum Action {
         /// Include runs from every session, not just this one.
         #[arg(long)]
         all: bool,
+        /// Leave out runs that have finished.
+        #[arg(long)]
+        running: bool,
     },
     #[command(hide = true)]
     Menu,
@@ -235,15 +238,7 @@ pub(crate) fn settings(
     Ok(value)
 }
 #[cfg(target_os = "linux")]
-fn idle_context(args: &Value) -> Result<bool> {
-    #[derive(serde::Deserialize)]
-    struct Header {
-        status: String,
-        session_id: Option<String>,
-        noticed: Option<bool>,
-        name: Option<String>,
-        finished: Option<f64>,
-    }
+fn context_runs(args: &Value) -> Result<Option<Vec<String>>> {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Index {
         modified: std::time::SystemTime,
@@ -251,51 +246,71 @@ fn idle_context(args: &Value) -> Result<bool> {
         sessions: std::collections::BTreeSet<String>,
     }
     let Some(sid) = owner_session(args["session"]["id"].as_str()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let root = home()?.join("subagents");
     let dir = root.join("runs");
     let lock = std::fs::File::open(dir.join(".lock"))?;
-    lock.try_lock_shared()?;
+    lock.lock_shared()?;
     let modified = dir.metadata()?.modified()?;
     let path = root.join("context-index-v1.json");
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(index) = serde_json::from_slice::<Index>(&bytes)
-        && index.modified == modified
+    let known = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
+        .filter(|index| index.modified == modified);
+    if known
+        .as_ref()
+        .is_some_and(|index| !index.active && !index.sessions.contains(&sid))
     {
-        return Ok(!index.active && !index.sessions.contains(&sid));
+        return Ok(Some(Vec::new()));
     }
     let mut index = Index {
         modified,
         active: false,
         sessions: Default::default(),
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs_f64();
-    for entry in std::fs::read_dir(&dir)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
-            continue;
+    let now = now_epoch();
+    let mut runs = Vec::new();
+    let (mut mine, mut queued, mut orphaned) = (false, false, false);
+    for job in runs::rows(&dir)? {
+        let status = job["status"].as_str().unwrap_or("lost");
+        let owner = job["session_id"].as_str().unwrap_or("");
+        let active = matches!(status, "running" | "waiting" | "stopping");
+        let live = active || status == "queued";
+        index.active |= live;
+        queued |= status == "queued";
+        orphaned |= active
+            && job["supervisor_birth"].as_str().is_some_and(|birth| {
+                let pid = job["supervisor_pid"].as_u64().unwrap_or(0);
+                start_ticks(pid).map(|t| t.to_string()).as_deref() != Some(birth)
+            });
+        let told = !live
+            && job["noticed"] == true
+            && (job["name"].is_null()
+                || job["finished"]
+                    .as_f64()
+                    .is_some_and(|t| t != 0.0 && now - t > 86400.0));
+        if !live && !told {
+            index.sessions.insert(owner.to_string());
         }
-        let item: Header = serde_json::from_slice(&std::fs::read(path)?)?;
-        if matches!(
-            item.status.as_str(),
-            "running" | "waiting" | "stopping" | "queued"
-        ) {
-            index.active = true;
-            break;
-        }
-        if let Some(owner) = item.session_id
-            && (item.noticed != Some(true)
-                || (item.name.is_some()
-                    && item.finished.is_none_or(|t| t == 0.0 || now - t <= 86400.0)))
+        let wanted = !told && owner == sid;
+        mine |= wanted;
+        if (live || wanted)
+            && let Some(rid) = job["run_id"].as_str()
         {
-            index.sessions.insert(owner);
+            runs.push(rid.to_string());
         }
     }
-    write_atomic(&path, &serde_json::to_vec(&index)?)?;
-    Ok(!index.active && !index.sessions.contains(&sid))
+    if known.is_none() {
+        write_atomic(&path, &serde_json::to_vec(&index)?)?;
+    }
+    if queued {
+        return Ok(None);
+    }
+    if !mine && !orphaned {
+        runs.clear();
+    }
+    Ok(Some(runs))
 }
 // Retain the tested Python process supervisor while the UI/CLI is native Rust.
 // Embedded source makes the installed executable independent of the source tree.
@@ -316,13 +331,19 @@ fn runtime() -> Result<PathBuf> {
 }
 pub(crate) fn backend(
     action: &str,
-    args: Value,
+    #[allow(unused_mut)] mut args: Value,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<Value> {
     #[cfg(target_os = "linux")]
-    if matches!(action, "context" | "notices") && idle_context(&args).unwrap_or(false) {
-        return Ok(json!({"text":""}));
+    if matches!(action, "context" | "notices")
+        && std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_none()
+        && let Ok(Some(runs)) = context_runs(&args)
+    {
+        if runs.is_empty() {
+            return Ok(json!({"text":""}));
+        }
+        args["runs"] = json!(runs);
     }
     let cfg = settings(None, None, None, None)?;
     let script = concat!(
@@ -333,9 +354,9 @@ pub(crate) fn backend(
         "elif action=='stop': result=ns['stop_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('global')))\n",
         "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'],(args.get('session') or {}).get('id',''),bool(args.get('files')))\n",
         "elif action=='set': result=ns['set_run'](args['run_id'],args.get('model'),args.get('effort'),(args.get('session') or {}).get('id',''))\n",
-        "elif action=='adopt': result=ns['adopt_runs'](args['source'],args['session']['id'])\n",
-        "elif action=='context': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''))}\n",
-        "elif action=='notices': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),False)}\n",
+        "elif action=='adopt': result=ns['adopt_runs'](args['source'],args['session']['id'],args.get('before_ms'))\n",
+        "elif action=='context': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),True,args.get('runs'))}\n",
+        "elif action=='notices': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),False,args.get('runs'))}\n",
         "print(json.dumps(result))\n"
     );
     // ValueError is the supervisor's user-facing refusal ("unknown run",
@@ -1720,8 +1741,16 @@ const USAGE_DETAIL: &str = include_str!("../AGENTS.md");
 
 /// JSON rows for the host's agents panel: the same entries the text menu
 /// numbers, plus the session/target fields its actions need.
-fn entries_json(all: bool) -> Result<Value> {
-    let entries = menu_order(collect_entries(true, all)?);
+fn entries_json(all: bool, running: bool) -> Result<Value> {
+    let mut entries = menu_order(collect_entries(true, all)?);
+    if running {
+        entries.retain(|e| {
+            matches!(
+                e.status.as_str(),
+                "running" | "stopping" | "waiting" | "queued"
+            )
+        });
+    }
     let rows: Vec<Value> = entries
         .iter()
         .enumerate()
@@ -1874,7 +1903,7 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             args["session"] = json!({"id": sid});
             backend("set", args, None, None)
         }
-        Action::Entries { all } => entries_json(all),
+        Action::Entries { all, running } => entries_json(all, running),
         Action::Menu => menu(),
         Action::Open { target } => open(&target),
         Action::Status {
@@ -1940,7 +1969,7 @@ fn present(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
-fn continued_from(sid: &str) -> Option<String> {
+fn continued_from(sid: &str) -> Option<(String, u64)> {
     let path = home().ok()?.join("sessions").join(format!("{sid}.jsonl"));
     let file = io::BufReader::new(std::fs::File::open(path).ok()?);
     let first = file
@@ -1962,16 +1991,16 @@ fn continued_from(sid: &str) -> Option<String> {
                 .1
         }
     };
-    Some(source.to_string())
+    Some((source.to_string(), first["timestamp"].as_u64()?))
 }
 
 fn adopt_continued_runs(sid: &str) -> bool {
-    let Some(source) = continued_from(sid) else {
+    let Some((source, before_ms)) = continued_from(sid) else {
         return true;
     };
     backend(
         "adopt",
-        json!({"source": source, "session": {"id": sid}}),
+        json!({"source": source, "before_ms": before_ms, "session": {"id": sid}}),
         None,
         None,
     )
