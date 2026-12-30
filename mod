@@ -1506,11 +1506,27 @@ AUTOGROUP_NICE = 10
 AUTOGROUP_EVERY = 5.0
 
 
+def live_descendants(root_pid):
+    out, stack = [], [root_pid]
+    try:
+        while stack:
+            pid = stack.pop()
+            for task in Path(f"/proc/{pid}/task").iterdir():
+                with contextlib.suppress(ProcessLookupError):
+                    kids = [int(kid) for kid in (task / "children").read_text().split()]
+                    out += kids
+                    stack += kids
+    except FileNotFoundError:
+        if not Path("/proc/self/task", str(os.getpid()), "children").exists():
+            return descendants(root_pid)
+    return out
+
+
 def lower_priority(root_pid=None):
     if not sys.platform.startswith("linux"):
         return True
     done = True
-    for pid in [os.getpid()] if root_pid is None else [root_pid, *descendants(root_pid)]:
+    for pid in [os.getpid()] if root_pid is None else [root_pid, *live_descendants(root_pid)]:
         try:
             if os.getsid(pid) != pid:
                 continue
