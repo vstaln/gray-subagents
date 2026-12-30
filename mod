@@ -2107,7 +2107,7 @@ def roster(sid, jobs):
         return ""
     now = time.time()
     rows = []
-    for job in reversed(jobs):
+    for job in sorted(jobs, key=lambda job: job["status"] not in LIVE):
         if job.get("session_id") != sid or not job.get("name"):
             continue
         if job["status"] not in LIVE and now - (job.get("finished") or now) > 86400:
