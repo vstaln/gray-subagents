@@ -3489,6 +3489,7 @@ def run_phase(rid, prompt, resume_sid, job):
         env["GRAY_COMPACT_AT"] = job["context"]
     argv = [binary] + (["--session", resume_sid] if resume_sid else []) \
         + (["--provider", job["provider_arg"]] if job.get("provider_arg") else []) \
+        + (["--model", job["model"]] if job.get("provider_arg") and job.get("model") else []) \
         + ["-p", prompt, "--json"]
     # Long-running delegated work outlives the default print-mode request
     # meter; GRAY_SUBAGENTS_MAX_REQUESTS (default 256) widens it for children.
