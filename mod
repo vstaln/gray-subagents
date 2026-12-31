@@ -2110,16 +2110,16 @@ def roster(sid, jobs):
     for job in sorted(jobs, key=lambda job: job["status"] not in LIVE):
         if job.get("session_id") != sid or not job.get("name"):
             continue
-        if job["status"] not in LIVE and now - (job.get("finished") or now) > 86400:
+        if job["status"] not in LIVE and now - (job.get("finished") or now) > 3600:
             continue
         if any(r[0] == job["name"] for r in rows):
             continue
         task = " ".join((job.get("task") or "").split())
         task = task[:60] + ("\u2026" if len(task) > 60 else "")
         if job["status"] in LIVE:
-            state = f"{job['status']} {int((now - job.get('created', now)) // 60)}m"
+            state = job["status"]
         else:
-            state = f"idle, {job['status']} {int((now - (job.get('finished') or now)) // 60)}m ago"
+            state = f"idle, {job['status']}"
         rows.append((job["name"], f"- {job['name']}: {state} \u00b7 {task}"))
         if len(rows) == 8:
             break
