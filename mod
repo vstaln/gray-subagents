@@ -2683,6 +2683,11 @@ def spawn_jobs(args, session):
                           os.environ.get("GRAY_MODEL") or None), context,
                 chosen=bool(first_set(item.get("model"), args.get("model"),
                                       os.environ.get("GRAY_SUBAGENTS_MODEL_CHOSEN") or None)))
+        if (not host and not provider_env and not provider_arg and me and not me.get("host")
+                and (model or "") == (me.get("model") or "")):
+            provider_env = dict(me.get("provider_env") or {})
+            provider_arg = me.get("provider_arg") or None
+            provider_label = me.get("provider_label") or None
         if not host and not provider_env and not provider_arg:
             provider_env = {k: os.environ[k] for k in
                             ("GRAY_PROVIDER_ID", "GRAY_AUTH_REF", "GRAY_BASE_URL", "GRAY_MODEL")
