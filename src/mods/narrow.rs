@@ -245,7 +245,7 @@ fn plan(
 // run: spawn a detached `gray -p` child under the resolved grant
 // ---------------------------------------------------------------------------
 
-fn gray_binary() -> String {
+pub(crate) fn gray_binary() -> String {
     std::env::var("GRAY_SUBAGENTS_BIN")
         .or_else(|_| std::env::var("GRAY_BIN"))
         .unwrap_or_else(|_| "gray".to_string())
@@ -295,18 +295,20 @@ fn spawn_child(
     cmd.arg("-p")
         .arg("-")
         .arg("--json")
-        .arg("--max-requests")
-        .arg(std::env::var("GRAY_SUBAGENTS_MAX_REQUESTS").unwrap_or_else(|_| "256".into()))
         .current_dir(cwd)
         .stdin(std::process::Stdio::from(prompt_in))
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err));
+    if let Some(limit) = std::env::var_os("GRAY_SUBAGENTS_MAX_REQUESTS").filter(|l| !l.is_empty()) {
+        cmd.arg("--max-requests").arg(limit);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
     // Matches gray-subagents' child env: marks the session auxiliary and the
     // run detached; GRAY_SUBAGENTS_ACTIVE keeps its own recursion guard working.
-    cmd.env("GRAY_SUBAGENTS_ACTIVE", "1")
+    cmd.env_remove("GRAY_SUBAGENTS_RUN")
+        .env("GRAY_SUBAGENTS_ACTIVE", "1")
         .env("GRAY_SESSION_ORIGIN", "subagent")
         .env("GRAY_AGENT_NAME", name)
         .env("NO_COLOR", "1")
@@ -320,6 +322,14 @@ fn spawn_child(
             for (k, v) in &route.env {
                 cmd.env(k, v);
             }
+        }
+        if let Some(provider) = &route.provider {
+            cmd.args(["--provider", provider])
+                .env_remove("GRAY_BASE_URL")
+                .env_remove("GRAY_API_KEY")
+                .env("GRAY_PROVIDER_ID", "")
+                .env("GRAY_AUTH_REF", "")
+                .env("GRAY_CREDENTIAL_SOURCE", "");
         }
         cmd.env("GRAY_MODEL", &route.model);
     }

@@ -13,6 +13,7 @@ mod narrow;
 #[path = "mods/narrow_lib.rs"]
 pub mod narrow_lib;
 mod panel;
+mod runs;
 use std::{
     io::{self, BufRead, Write},
     path::PathBuf,
@@ -75,6 +76,11 @@ enum Action {
         /// from with --isolation. Defaults to this session's cwd.
         #[arg(long)]
         cwd: Option<String>,
+        /// Run the whole child on another computer over ssh: a place from
+        /// `gray subagents places`, an ssh alias or user@host, or 'local'. It uses the Gray and sign-ins there, and --cwd is a
+        /// folder there (default: the home folder).
+        #[arg(long)]
+        host: Option<String>,
         /// Phase budget for this run — the task turn plus each steered
         /// follow-up (1-1024, default 32; GRAY_SUBAGENTS_MAX_PHASES overrides).
         #[arg(long)]
@@ -83,14 +89,34 @@ enum Action {
     #[command(about = "Send a follow-up to a run; a finished run resumes its session")]
     Steer {
         run_id: String,
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required_unless_present = "attach", num_args = 1..)]
         message: Vec<String>,
+        #[arg(long, value_name = "PATH", help = "Attach a file (repeatable)")]
+        attach: Vec<PathBuf>,
+    },
+    #[command(about = "Change a run's model or effort from its next turn")]
+    Set {
+        run_id: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Name the computers runs can be sent to with --host: list, add, remove,
+    /// default, check, up and down.
+    #[command(disable_help_flag = true)]
+    Places {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     #[command(hide = true)]
     Entries {
         /// Include runs from every session, not just this one.
         #[arg(long)]
         all: bool,
+        /// Leave out runs that have finished.
+        #[arg(long)]
+        running: bool,
     },
     #[command(hide = true)]
     Menu,
@@ -212,15 +238,7 @@ pub(crate) fn settings(
     Ok(value)
 }
 #[cfg(target_os = "linux")]
-fn idle_context(args: &Value) -> Result<bool> {
-    #[derive(serde::Deserialize)]
-    struct Header {
-        status: String,
-        session_id: Option<String>,
-        noticed: Option<bool>,
-        name: Option<String>,
-        finished: Option<f64>,
-    }
+fn context_runs(args: &Value) -> Result<Option<Vec<String>>> {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Index {
         modified: std::time::SystemTime,
@@ -228,86 +246,75 @@ fn idle_context(args: &Value) -> Result<bool> {
         sessions: std::collections::BTreeSet<String>,
     }
     let Some(sid) = owner_session(args["session"]["id"].as_str()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let root = home()?.join("subagents");
     let dir = root.join("runs");
     let lock = std::fs::File::open(dir.join(".lock"))?;
-    lock.try_lock_shared()?;
+    lock.lock_shared()?;
     let modified = dir.metadata()?.modified()?;
     let path = root.join("context-index-v1.json");
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(index) = serde_json::from_slice::<Index>(&bytes)
-        && index.modified == modified
+    let known = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
+        .filter(|index| index.modified == modified);
+    if known
+        .as_ref()
+        .is_some_and(|index| !index.active && !index.sessions.contains(&sid))
     {
-        return Ok(!index.active && !index.sessions.contains(&sid));
+        return Ok(Some(Vec::new()));
     }
     let mut index = Index {
         modified,
         active: false,
         sessions: Default::default(),
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs_f64();
-    for entry in std::fs::read_dir(&dir)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
-            continue;
+    let now = now_epoch();
+    let mut runs = Vec::new();
+    let (mut mine, mut queued, mut orphaned) = (false, false, false);
+    for job in runs::rows(&dir)? {
+        let status = job["status"].as_str().unwrap_or("lost");
+        let owner = job["session_id"].as_str().unwrap_or("");
+        let active = matches!(status, "running" | "waiting" | "stopping");
+        let live = active || status == "queued";
+        index.active |= live;
+        queued |= status == "queued";
+        orphaned |= active
+            && job["supervisor_birth"].as_str().is_some_and(|birth| {
+                let pid = job["supervisor_pid"].as_u64().unwrap_or(0);
+                start_ticks(pid).map(|t| t.to_string()).as_deref() != Some(birth)
+            });
+        let told = !live
+            && job["noticed"] == true
+            && (job["name"].is_null()
+                || job["finished"]
+                    .as_f64()
+                    .is_some_and(|t| t != 0.0 && now - t > 86400.0));
+        if !live && !told {
+            index.sessions.insert(owner.to_string());
         }
-        let item: Header = serde_json::from_slice(&std::fs::read(path)?)?;
-        if matches!(
-            item.status.as_str(),
-            "running" | "waiting" | "stopping" | "queued"
-        ) {
-            index.active = true;
-            break;
-        }
-        if let Some(owner) = item.session_id
-            && (item.noticed != Some(true)
-                || (item.name.is_some()
-                    && item.finished.is_none_or(|t| t == 0.0 || now - t <= 86400.0)))
+        let wanted = !told && owner == sid;
+        mine |= wanted;
+        if (live || wanted)
+            && let Some(rid) = job["run_id"].as_str()
         {
-            index.sessions.insert(owner);
+            runs.push(rid.to_string());
         }
     }
-    write_atomic(&path, &serde_json::to_vec(&index)?)?;
-    Ok(!index.active && !index.sessions.contains(&sid))
+    if known.is_none() {
+        write_atomic(&path, &serde_json::to_vec(&index)?)?;
+    }
+    if queued {
+        return Ok(None);
+    }
+    if !mine && !orphaned {
+        runs.clear();
+    }
+    Ok(Some(runs))
 }
 // Retain the tested Python process supervisor while the UI/CLI is native Rust.
 // Embedded source makes the installed executable independent of the source tree.
-pub(crate) fn backend(
-    action: &str,
-    args: Value,
-    model: Option<&str>,
-    effort: Option<&str>,
-) -> Result<Value> {
-    #[cfg(target_os = "linux")]
-    if matches!(action, "context" | "notices") && idle_context(&args).unwrap_or(false) {
-        return Ok(json!({"text":""}));
-    }
-    let cfg = settings(None, None, None, None)?;
-    let script = concat!(
-        "import sys,json\nns={'__name__':'gray_subagents_backend','__file__':sys.argv[1]}\nexec(compile(open(sys.argv[1],encoding='utf-8').read(),sys.argv[1],'exec'),ns)\nargs=json.load(sys.stdin)\naction=sys.argv[2]\n",
-        "if action=='run': result=ns['spawn_jobs'](args,args.get('session') or {'cwd':__import__('os').getcwd()})\n",
-        "elif action=='status': result=ns['status_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('all')))\n",
-        "elif action=='view': result=ns['view_transcript'](args.get('run_id'),args.get('lines'))\n",
-        "elif action=='stop': result=ns['stop_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('global')))\n",
-        "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'],(args.get('session') or {}).get('id',''))\n",
-        "elif action=='context': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''))}\n",
-        "elif action=='notices': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),False)}\n",
-        "print(json.dumps(result))\n"
-    );
-    // ValueError is the supervisor's user-facing refusal ("unknown run",
-    // "name reserved"): surface its message, not a Python traceback.
-    let script = format!(
-        "try:\n{}\nexcept ValueError as e:\n    sys.stderr.write(str(e)+'\\n'); sys.exit(1)\n",
-        script
-            .lines()
-            .map(|l| format!("    {l}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
+fn runtime() -> Result<PathBuf> {
     let dir = home()?.join("subagents/runtime");
     std::fs::create_dir_all(&dir)?;
     let embedded: &[u8] = include_bytes!("../mod");
@@ -320,6 +327,49 @@ pub(crate) fn backend(
     if !runtime.exists() {
         write_atomic(&runtime, embedded)?;
     }
+    Ok(runtime)
+}
+pub(crate) fn backend(
+    action: &str,
+    #[allow(unused_mut)] mut args: Value,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    if matches!(action, "context" | "notices")
+        && std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_none()
+        && let Ok(Some(runs)) = context_runs(&args)
+    {
+        if runs.is_empty() {
+            return Ok(json!({"text":""}));
+        }
+        args["runs"] = json!(runs);
+    }
+    let cfg = settings(None, None, None, None)?;
+    let script = concat!(
+        "import sys,json\nns={'__name__':'gray_subagents_backend','__file__':sys.argv[1]}\nexec(compile(open(sys.argv[1],encoding='utf-8').read(),sys.argv[1],'exec'),ns)\nargs=json.load(sys.stdin)\naction=sys.argv[2]\n",
+        "if action=='run': result=ns['spawn_jobs'](args,args.get('session') or {'cwd':__import__('os').getcwd()})\n",
+        "elif action=='status': result=ns['status_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('all')))\n",
+        "elif action=='view': result=ns['view_transcript'](args.get('run_id'),args.get('lines'),args.get('fetch',True))\n",
+        "elif action=='stop': result=ns['stop_job'](args.get('run_id'),(args.get('session') or {}).get('id',''),bool(args.get('global')))\n",
+        "elif action=='steer': result=ns['steer_job'](args['run_id'],args['message'],(args.get('session') or {}).get('id',''),bool(args.get('files')))\n",
+        "elif action=='set': result=ns['set_run'](args['run_id'],args.get('model'),args.get('effort'),(args.get('session') or {}).get('id',''))\n",
+        "elif action=='adopt': result=ns['adopt_runs'](args['source'],args['session']['id'],args.get('before_ms'))\n",
+        "elif action=='context': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),True,args.get('runs'))}\n",
+        "elif action=='notices': result={'text':ns['completion_notices'](args.get('cwd'),(args.get('session') or {}).get('id',''),False,args.get('runs'))}\n",
+        "print(json.dumps(result))\n"
+    );
+    // ValueError is the supervisor's user-facing refusal ("unknown run",
+    // "name reserved"): surface its message, not a Python traceback.
+    let script = format!(
+        "try:\n{}\nexcept ValueError as e:\n    sys.stderr.write(str(e)+'\\n'); sys.exit(1)\n",
+        script
+            .lines()
+            .map(|l| format!("    {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let runtime = runtime()?;
     let mut cmd = Command::new(python_program());
     // gray-narrow is folded into this binary: default GRAY_NARROW_BIN to
     // ourselves so `run --tools` works without a separate install.
@@ -371,7 +421,10 @@ pub(crate) fn backend(
         cmd.env("GRAY_SUBAGENTS_MAX_RUNNING", cap.to_string());
     }
     if let Some(model) = model.or(cfg["model"].as_str()) {
-        cmd.env("GRAY_MODEL", model);
+        cmd.env("GRAY_MODEL", model)
+            .env("GRAY_SUBAGENTS_MODEL_CHOSEN", "1");
+    } else {
+        cmd.env_remove("GRAY_SUBAGENTS_MODEL_CHOSEN");
     }
     if let Some(effort) = effort.or(cfg["effort"].as_str()) {
         cmd.env("GRAY_THINKING_EFFORT", effort);
@@ -412,7 +465,7 @@ pub(crate) fn backend(
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 fn manifest() -> Value {
-    let mut m = json!({"name":"subagents","version":env!("CARGO_PKG_VERSION"),"protocol":"1.1","widget":true,"tools":[],"capabilities":["widget.override","host.say"],"completion":[{"arg":"run","description":"start a named subagent run"},{"arg":"status","description":"list this session's runs, or show one"},{"arg":"view","description":"transcript tail of a run"},{"arg":"steer","description":"message a run; resumes a finished one"},{"arg":"stop","description":"cancel a run, or all of this session's"},{"arg":"settings","description":"default model, effort, context, concurrency"}],"commands":["/subagents"],"command_descriptions":{"/subagents":"launch and manage subagents"},"hooks":["prompt/context","tool/before"],"subcommands":["subagents"],"turn_local":{"/subagents":["","status","view"]}});
+    let mut m = json!({"name":"subagents","version":env!("CARGO_PKG_VERSION"),"protocol":"1.1","widget":true,"tools":[],"capabilities":["widget.override","host.say"],"completion":[{"arg":"run","description":"start a named subagent run"},{"arg":"status","description":"list this session's runs, or show one"},{"arg":"view","description":"transcript tail of a run"},{"arg":"steer","description":"message a run; resumes a finished one"},{"arg":"set","description":"change a run's model or effort"},{"arg":"stop","description":"cancel a run, or all of this session's"},{"arg":"places","description":"computers runs can be sent to"},{"arg":"settings","description":"default model, effort, context, concurrency"}],"commands":["/subagents"],"command_descriptions":{"/subagents":"launch and manage subagents"},"hooks":["prompt/context","tool/before"],"subcommands":["subagents"],"turn_local":{"/subagents":["","status","view"]}});
     // Folded-in surfaces ride this manifest too: gray-narrow's tools
     // (narrow_delegate) plus the subagent_* model-facing tools.
     let mut tools: Vec<Value> = narrow::manifest_narrow()
@@ -478,9 +531,14 @@ pub(crate) struct Entry {
     /// job sessions. Empty while the child has not reached one, or for
     /// foreign workers holding no `.open` file.
     pub session: String,
+    pub host: String,
     /// Registry status verbatim; adopted workers are always "running".
     pub status: String,
     pub owner: String,
+    pub parent: String,
+    pub model: String,
+    pub provider: String,
+    pub effort: String,
     /// Registry runs accept steer/chat; raw `gray -p` workers do not.
     pub managed: bool,
     /// Creation time — `last` selects the newest run regardless of the
@@ -510,15 +568,7 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs_f64();
-        let mut jobs = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let job: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            jobs.push(job);
-        }
+        let mut jobs = runs::rows(&dir)?;
         jobs.sort_by(|a, b| {
             a["created"]
                 .as_f64()
@@ -528,6 +578,11 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
         });
         for job in jobs {
             let status = job["status"].as_str().unwrap_or("lost");
+            let host = job["host"]
+                .as_str()
+                .filter(|h| !h.is_empty())
+                .map(|h| job["place"].as_str().unwrap_or(h))
+                .unwrap_or("");
             let active = matches!(status, "running" | "stopping" | "waiting");
             // A queued run holds no slot and has no `finished` stamp yet, so it
             // is live for the stale-row filter as well.
@@ -549,6 +604,7 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
                 my_sid.is_none() && job["cwd"].as_str().map(PathBuf::from).as_ref() == Some(&cwd)
             } else {
                 my_sid.as_deref() == Some(job_sid)
+                    || my_sid.is_some() && my_sid.as_deref() == job["team"].as_str()
             };
             if !all && !visible {
                 continue;
@@ -569,7 +625,7 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
                         // in the record, not the UI.
                         let a = job["child_session"]
                             .as_str()
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && host.is_empty())
                             .and_then(session_activity)
                             .unwrap_or_else(|| job["activity"].as_str().unwrap_or("").into());
                         let a = a.strip_prefix("$ ").unwrap_or(&a);
@@ -624,6 +680,10 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
                                 .filter(|c| !c.is_empty())
                                 .map(|c| format!("ctx {c}"))
                                 .unwrap_or_default(),
+                            Some(host)
+                                .filter(|h| !h.is_empty())
+                                .map(|h| format!("on {h}"))
+                                .unwrap_or_default(),
                         ] {
                             if !part.is_empty() {
                                 m.push_str(&format!(" · {part}"));
@@ -635,9 +695,18 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
                     state,
                 },
                 target: job["run_id"].as_str().unwrap_or("").into(),
-                session: job["child_session"].as_str().unwrap_or("").into(),
+                session: job["child_session"]
+                    .as_str()
+                    .filter(|_| host.is_empty())
+                    .unwrap_or("")
+                    .into(),
+                host: host.into(),
                 status: status.into(),
                 owner: job["session_id"].as_str().unwrap_or("").into(),
+                parent: job["parent_run"].as_str().unwrap_or("").into(),
+                model: job["model"].as_str().unwrap_or("").into(),
+                provider: job["provider_arg"].as_str().unwrap_or("").into(),
+                effort: job["effort"].as_str().unwrap_or("").into(),
                 managed: true,
                 created: job["created"].as_f64().unwrap_or(0.0),
             });
@@ -647,8 +716,13 @@ pub(crate) fn collect_entries(include_stale: bool, all: bool) -> Result<Vec<Entr
         entries.push(Entry {
             target: w.session.clone().unwrap_or_else(|| w.name.clone()),
             session: w.session.clone().unwrap_or_default(),
+            host: String::new(),
             status: "running".into(),
             owner: String::new(),
+            parent: String::new(),
+            model: String::new(),
+            provider: String::new(),
+            effort: String::new(),
             managed: false,
             created: now_epoch() - w.elapsed,
             row: AgentRow {
@@ -849,9 +923,66 @@ fn open(target: &str) -> Result<Value> {
     Ok(open_card(
         &name,
         detail["status"].as_str().unwrap_or("lost"),
-        detail["child_session"].as_str().unwrap_or(""),
+        detail["child_session"]
+            .as_str()
+            .filter(|_| detail["host"].is_null())
+            .unwrap_or(""),
         true,
     ))
+}
+
+const MAX_FILES: usize = 8;
+
+pub(crate) fn rooted(cwd: &str, files: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let base = std::env::current_dir()?.join(cwd);
+    Ok(files.into_iter().map(|file| base.join(file)).collect())
+}
+
+fn file_word(path: &std::path::Path) -> Result<String> {
+    let path = path
+        .to_str()
+        .with_context(|| format!("{} is not a UTF-8 path", path.display()))?;
+    if path
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/\\:._-~+=@".contains(c))
+    {
+        return Ok(path.to_string());
+    }
+    let path = if cfg!(windows) {
+        format!("/{}", path.replace('\\', "/"))
+    } else {
+        path.to_string()
+    };
+    let mut word = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/:._-~".contains(&b) {
+            word.push(b as char);
+        } else {
+            word.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(word)
+}
+
+fn with_files(message: &str, files: &[PathBuf]) -> Result<String> {
+    if files.is_empty() {
+        return Ok(message.to_string());
+    }
+    anyhow::ensure!(
+        files.len() <= MAX_FILES,
+        "a message carries at most {MAX_FILES} files"
+    );
+    let mut text = message.trim_end().to_string();
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str("Attached files:");
+    for file in files {
+        anyhow::ensure!(file.is_file(), "{} is not a file", file.display());
+        text.push('\n');
+        text.push_str(&file_word(file)?);
+    }
+    Ok(text)
 }
 
 /// `chat NAME|N 'msg'` — a follow-up into the run's own child session.
@@ -860,8 +991,18 @@ fn open(target: &str) -> Result<Value> {
 /// subagent session and how Claude Code messages a background task.
 /// Raw `gray -p` workers have no supervisor: there is nothing to queue
 /// into, so chat says so instead of steering into the void.
-pub(crate) fn chat(target: &str, message: Vec<String>, sid: Option<&str>) -> Result<Value> {
-    let entries = menu_order(collect_entries(true, false)?);
+pub(crate) fn chat(
+    target: &str,
+    message: Vec<String>,
+    files: &[PathBuf],
+    sid: Option<&str>,
+) -> Result<Value> {
+    let text = with_files(&message.join(" "), files)?;
+    let teamed = std::env::var_os("GRAY_SUBAGENTS_RUN").is_some() && !text.trim().is_empty();
+    let entries = match teamed {
+        true => Vec::new(),
+        false => menu_order(collect_entries(true, false)?),
+    };
     let entry = resolve_entry(&entries, target).map(|e| {
         (
             e.target.clone(),
@@ -872,14 +1013,14 @@ pub(crate) fn chat(target: &str, message: Vec<String>, sid: Option<&str>) -> Res
         )
     });
     let steer = |rid: &str| {
-        let mut args = json!({"run_id": rid, "message": message.join(" ")});
+        let mut args = json!({"run_id": rid, "message": text, "files": !files.is_empty()});
         if let Some(id) = sid.filter(|s| !s.is_empty()) {
             args["session"] = json!({"id": id});
         }
         backend("steer", args, None, None)
     };
     if let Some((rid, name, status, session, managed)) = entry {
-        if message.is_empty() {
+        if message.is_empty() && files.is_empty() {
             return Ok(open_card(&name, &status, &session, managed));
         }
         if !managed {
@@ -894,7 +1035,7 @@ pub(crate) fn chat(target: &str, message: Vec<String>, sid: Option<&str>) -> Res
         }
         return steer(&rid);
     }
-    if message.is_empty() {
+    if message.is_empty() && files.is_empty() {
         anyhow::bail!("steer needs a target and a message — steer NAME 'follow-up'");
     }
     steer(target)
@@ -1364,7 +1505,7 @@ fn foreign_scan(managed: &std::collections::HashSet<u64>, scoped: bool) -> Vec<F
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "?".into());
-        let session = own_session_of_pid(pid).or_else(|| env_value(pid, "GRAY_SESSION_ID"));
+        let session = own_session_of_pid(pid);
         let name = env_value(pid, "GRAY_AGENT_NAME")
             .or_else(|| session.clone())
             .unwrap_or_else(|| format!("worker-{pid}"));
@@ -1402,7 +1543,6 @@ fn foreign_scan(managed: &std::collections::HashSet<u64>, scoped: bool) -> Vec<F
         let session = row["session"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .or_else(|| row["owner"].as_str().filter(|s| !s.is_empty()))
             .map(str::to_string);
         let elapsed = row["started"]
             .as_f64()
@@ -1448,20 +1588,7 @@ fn managed_pids() -> std::collections::HashSet<u64> {
     let Ok(dir) = home().map(|h| h.join("subagents/runs")) else {
         return out;
     };
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in read.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(job) = serde_json::from_slice::<Value>(&raw) else {
-            continue;
-        };
+    for job in runs::rows(&dir).unwrap_or_default() {
         let Some(pid) = job["child_pid"].as_u64() else {
             continue;
         };
@@ -1589,14 +1716,41 @@ pub(crate) fn resolve_model(spec: &str) -> Result<String> {
     model_catalog::resolve_model(spec, &home()?)
 }
 
-const USAGE: &str = "Subagents: spawn with `kit subagent_spawn`, never `gray subagents run`. Fan independent work out with `tasks` (1-8). A finished child's report arrives as your next message: end your turn instead of polling with `kit subagent_check`. `kit subagent_message` steers a running child or gives an idle named one more work, `kit subagent_stop` ends. Pass a descriptive `name`; omit `model` to inherit the session's model, or prefix with a connected provider (`provider/model`, e.g. `openai/gpt-6.2-sol`) when routing across providers. Set `isolation: worktree` when parallel runs edit one repo, and pass `cwd: <repo>` when this session's cwd is not that repo — a worktree is cut from `cwd` (default: this session's cwd) and a non-repo base fails before the child starts. Runs are detached and outlive this session. The `gray subagents` CLI is the fallback; `--help` documents it.";
+fn default_is_remote() -> bool {
+    let places = || -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(home().ok()?.join("places.json")).ok()?).ok()
+    };
+    places().is_some_and(|p| {
+        p["default"]
+            .as_str()
+            .is_some_and(|d| !matches!(d, "" | "local"))
+    })
+}
+
+pub(crate) fn model_for(spec: &str, host: Option<&str>) -> Result<String> {
+    match host {
+        Some(host) if host != "local" => Ok(spec.to_string()),
+        None if default_is_remote() => Ok(spec.to_string()),
+        _ => resolve_model(spec),
+    }
+}
+
+const USAGE: &str = "Subagents: spawn with `kit subagent_spawn`, never `gray subagents run`. Fan independent work out with `tasks` (1-8). A finished child's report arrives as your next message: end your turn instead of polling with `kit subagent_check`. `kit subagent_message` steers a running child or gives an idle named one more work, `kit subagent_stop` ends. Subagents can start their own subagents and message each other by name. Pass a descriptive `name`; omit `model` to inherit the session's model, or prefix with a connected provider (`provider/model`, e.g. `openai/gpt-6.2-sol`) when routing across providers. Set `isolation: worktree` when parallel runs edit one repo, and pass `cwd: <repo>` when this session's cwd is not that repo — a worktree is cut from `cwd` (default: this session's cwd) and a non-repo base fails before the child starts. Runs are detached and outlive this session. The `gray subagents` CLI is the fallback; `--help` documents it.";
 
 const USAGE_DETAIL: &str = include_str!("../AGENTS.md");
 
 /// JSON rows for the host's agents panel: the same entries the text menu
 /// numbers, plus the session/target fields its actions need.
-fn entries_json(all: bool) -> Result<Value> {
-    let entries = menu_order(collect_entries(true, all)?);
+fn entries_json(all: bool, running: bool) -> Result<Value> {
+    let mut entries = menu_order(collect_entries(true, all)?);
+    if running {
+        entries.retain(|e| {
+            matches!(
+                e.status.as_str(),
+                "running" | "stopping" | "waiting" | "queued"
+            )
+        });
+    }
     let rows: Vec<Value> = entries
         .iter()
         .enumerate()
@@ -1628,6 +1782,11 @@ fn entries_json(all: bool) -> Result<Value> {
                 "activity": activity,
                 "session": e.session,
                 "owner": e.owner,
+                "parent": e.parent,
+                "model": e.model,
+                "provider": e.provider,
+                "effort": e.effort,
+                "host": e.host,
                 "target": e.target,
                 "managed": e.managed,
                 "running": running,
@@ -1639,8 +1798,24 @@ fn entries_json(all: bool) -> Result<Value> {
     Ok(json!({"entries": rows}))
 }
 
+fn places(args: &[String]) -> Result<Command> {
+    let mut cmd = Command::new(python_program());
+    cmd.arg(runtime()?).arg("--places").args(args);
+    cmd.env("GRAY_HOME", home()?);
+    Ok(cmd)
+}
+
 fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
     match action {
+        Action::Places { args } => {
+            anyhow::ensure!(
+                args.first().is_none_or(|a| a != "up"),
+                "starting a machine takes minutes: run `gray subagents places up NAME` in a terminal"
+            );
+            let out = places(&args)?.stdin(Stdio::null()).output()?;
+            let text = [out.stdout, out.stderr].concat();
+            Ok(json!({"text": String::from_utf8_lossy(&text)}))
+        }
         Action::Settings {
             model,
             effort,
@@ -1657,6 +1832,7 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             approve,
             isolation,
             cwd,
+            host,
             max_phases,
         } => {
             let mut args = json!({"task":task.join(" ")});
@@ -1677,7 +1853,10 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
                 args["max_phases"] = json!(max_phases);
             }
             if let Some(model) = model {
-                args["model"] = json!(resolve_model(&model)?);
+                args["model"] = json!(model_for(&model, host.as_deref())?);
+            }
+            if let Some(host) = host {
+                args["host"] = json!(host);
             }
             if let Some(effort) = effort {
                 args["effort"] = json!(check_effort(&effort)?);
@@ -1700,8 +1879,31 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             args["session"] = owner;
             backend("run", args, None, None)
         }
-        Action::Steer { run_id, message } => chat(&menu_target(&run_id), message, None),
-        Action::Entries { all } => entries_json(all),
+        Action::Steer {
+            run_id,
+            message,
+            attach,
+        } => {
+            let cwd = session.and_then(|s| s["cwd"].as_str()).unwrap_or("");
+            chat(&menu_target(&run_id), message, &rooted(cwd, attach)?, None)
+        }
+        Action::Set {
+            run_id,
+            model,
+            effort,
+        } => {
+            let mut args = json!({"run_id": menu_target(&run_id)});
+            if let Some(model) = model {
+                args["model"] = json!(resolve_model(&model)?);
+            }
+            if let Some(effort) = effort {
+                args["effort"] = json!(check_effort(&effort)?);
+            }
+            let sid = owner_session(session.and_then(|s| s["id"].as_str())).unwrap_or_default();
+            args["session"] = json!({"id": sid});
+            backend("set", args, None, None)
+        }
+        Action::Entries { all, running } => entries_json(all, running),
         Action::Menu => menu(),
         Action::Open { target } => open(&target),
         Action::Status {
@@ -1767,7 +1969,46 @@ fn present(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
+fn continued_from(sid: &str) -> Option<(String, u64)> {
+    let path = home().ok()?.join("sessions").join(format!("{sid}.jsonl"));
+    let file = io::BufReader::new(std::fs::File::open(path).ok()?);
+    let first = file
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .find(|row| row["message"]["role"] == "user")?;
+    let text = first["message"]["content"]
+        .as_array()?
+        .iter()
+        .find_map(|block| block["text"].as_str())?;
+    let line = text.lines().next()?.strip_suffix('.')?;
+    let source = match line.strip_prefix("Continue from chat ") {
+        Some(id) => id,
+        None => {
+            line.strip_prefix("Continue from the \"")?
+                .strip_suffix(')')?
+                .rsplit_once("\" chat (")?
+                .1
+        }
+    };
+    Some((source.to_string(), first["timestamp"].as_u64()?))
+}
+
+fn adopt_continued_runs(sid: &str) -> bool {
+    let Some((source, before_ms)) = continued_from(sid) else {
+        return true;
+    };
+    backend(
+        "adopt",
+        json!({"source": source, "before_ms": before_ms, "session": {"id": sid}}),
+        None,
+        None,
+    )
+    .is_ok_and(|v| v["done"] == true)
+}
+
 fn sidecar() -> Result<()> {
+    let mut adoption_checked: Option<String> = None;
     for line in io::stdin().lock().lines() {
         let Ok(req) = serde_json::from_str::<Value>(&line?) else {
             continue;
@@ -1809,10 +2050,19 @@ fn sidecar() -> Result<()> {
             Some("plugin/manifest") => Ok(manifest()),
             Some("prompt/context") => {
                 if std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_some() {
-                    Ok(json!({"text":""}))
+                    let text = std::env::var_os("GRAY_SUBAGENTS_RUN")
+                        .and_then(|_| backend("context", json!({}), None, None).ok())
+                        .and_then(|v| v["text"].as_str().map(str::to_owned));
+                    Ok(json!({"text": text.unwrap_or_default()}))
                 } else {
                     let cwd = req["params"]["cwd"].as_str().unwrap_or("");
                     let session = req["params"].get("session").cloned().unwrap_or(json!({}));
+                    if let Some(sid) = session["id"].as_str().filter(|s| !s.is_empty())
+                        && adoption_checked.as_deref() != Some(sid)
+                        && adopt_continued_runs(sid)
+                    {
+                        adoption_checked = Some(sid.to_string());
+                    }
                     let notices =
                         backend("context", json!({"cwd":cwd,"session":session}), None, None)
                             .ok()
@@ -1895,7 +2145,7 @@ fn sidecar() -> Result<()> {
 fn preprocess(mut argv: Vec<String>) -> Vec<String> {
     const VERBS: &[&str] = &[
         "settings", "run", "steer", "status", "view", "stop", "widget", "manifest", "menu", "open",
-        "entries", "help",
+        "entries", "help", "places", "set",
     ];
     if argv.len() == 2 && !argv[1].starts_with('-') && !VERBS.contains(&argv[1].as_str()) {
         argv.insert(1, "open".to_string());
@@ -1998,6 +2248,10 @@ fn main() -> Result<()> {
     let action = cli
         .command
         .or_else(|| (!stdin_is_pipe()).then_some(Action::Menu));
+    if let Some(Action::Places { args }) = &action {
+        let status = places(args)?.status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
     if let Some(action) = action {
         print_out(&execute(action, None)?)
     } else {

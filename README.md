@@ -48,6 +48,36 @@ any later session can inspect, steer, or stop them.
 - `run --isolation worktree` gives the child its own git worktree — required
   when parallel runs edit the same repo. Clean worktrees are removed with
   their branch; dirty ones stay and report a "worktree kept" note.
+- `run --host HOST` (an ssh alias or `user@host`; `host` on `subagent_spawn`)
+  runs the whole child — agent loop, model calls and tools — on another
+  computer. This machine keeps only a supervisor and one ssh link. The Gray
+  there uses its own sign-ins, plugins and models; nothing is copied to it.
+  `--cwd` is a folder there (default: its home), and `--isolation` and
+  attachments are refused. Status, view, steer and stop work as usual, and a
+  finished run resumes on the same host. Stopping the run or losing the link
+  ends the remote processes; a silently dead link ends them within 3 minutes.
+- `gray subagents places` names those computers, in `$GRAY_HOME/places.json`.
+  `--host` takes a place name, and `places default NAME` sends every run there
+  except one that names `local`, a folder that exists here or a worktree.
+  Without a default, runs stay on this computer.
+
+  ```sh
+  # a computer you can already ssh to
+  gray subagents places add studio me@studio --dir '~/work'
+  gray subagents places check studio
+  gray subagents run --host studio 'Run the test suite'
+
+  # a cloud machine, switched on by your own commands
+  gray subagents places add gpu --up './gpu-start.sh' --down './gpu-stop.sh'
+  gray subagents run --host gpu 'Train the small model'
+  gray subagents places down gpu
+  ```
+
+  `up` is any shell command that starts a machine and prints its ssh host as
+  its last line. **You pay for what you start:** `places up`, or a run sent to
+  that place, starts it, and nothing stops it except `places down`. The list
+  marks a machine that may be costing money. Host keys, Gray and sign-ins are
+  yours to set up there; `places check` prints the command for whatever is missing.
 - A timed-out run reports marked partial output and stays steerable —
   `steer NAME 'continue'` resumes where it stopped.
 - `view [NAME]` prints a run's transcript tail; bare `view` shows the latest run.
@@ -98,6 +128,7 @@ gray subagents 2                     # select row 2 → its open card
 gray subagents view watcher --lines 40   # transcript tail: task, tool calls, replies
 gray subagents steer watcher "follow-up instructions"
 gray subagents steer last "redirect the newest run"
+gray subagents steer watcher --attach shot.png "the layout breaks like this"
 gray subagents stop watcher
 ```
 
@@ -164,6 +195,10 @@ worker's name, session slug, or pid all the same.
   message), so a live turn sees it at its next step rather than at turn end;
   a child binary without that support falls back to queue-then-resume.
   Steering is per-phase: each phase gets the run's timeout fresh.
+- `--attach PATH` (up to 8) sends files along. The message ends with an
+  `Attached files:` list of their absolute paths. A phase that starts from the
+  message carries images, PDFs, audio and video as real attachments; a live
+  turn takes text only, so the child opens the listed paths itself.
 
 Every phase is a `gray -p --json` child; the supervisor parses its NDJSON
 rows for the session id, live `activity` (last tool/detail — shown by
@@ -265,13 +300,14 @@ over this same supervisor — a mechanics port of
 [prime-agent](https://github.com/PrimeIntellect-ai/prime-agent)'s recursive
 subagent API (MIT-licensed; no prime-agent code is copied):
 
-- `subagent_spawn {prompt, name?, model?, effort?, isolation?}` — admit a
+- `subagent_spawn {prompt, name?, model?, effort?, host?, isolation?}` — admit a
   child, return a handle immediately, never the answer. `tasks: [...]` fans
-  out 1–8 in one admission. Depth-1 is enforced by the supervisor itself;
+  out 1–8 in one admission. A child can start its own
+  children, up to three levels deep and 24 live runs per chat;
   no per-session spawn budget — `max_running` caps concurrency (default 128).
 - `subagent_check {targets?, wait_ms?}` — typed snapshots (name, status,
   settled, activity, transcript-tail preview) without steering.
-- `subagent_message {name, message}` — steer a running child; a finished one's
+- `subagent_message {name, message, attachments?}` — steer a running child; a finished one's
   session resumes.
 - `subagent_stop {name}` — stop a run (foreign workers included).
 - `subagent_note {message}` — append to `~/.gray/subagents/notes/<sid>.md`

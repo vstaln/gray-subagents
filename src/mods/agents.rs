@@ -1,6 +1,6 @@
 //! Folded-in subagent tool surface: prime-agent-style tools over the
 //! subagent supervisor (mechanics port — no prime code). The supervisor
-//! itself enforces depth-1 (`GRAY_SUBAGENTS_ACTIVE`) and the running cap
+//! itself enforces the depth and team limits and the running cap
 //! (`max_running` setting); this layer adds the model-facing tool surface
 //! prime's `spawn/collect/send/delete/progress_note` map to, plus the
 //! session notes. No duplicate registry —
@@ -16,11 +16,10 @@ use gray_subagents::widget::{AgentState, quota_note};
 
 use crate::{
     Entry, backend, chat, collect_entries, foreign_stop, home, menu_order, menu_target,
-    owner_session, resolve_entry,
+    owner_session, resolve_entry, rooted,
 };
 
 const COLLECT_MAX_WAIT_MS: u64 = 120_000;
-const DEPTH_MSG: &str = "subagent_spawn is unavailable inside a subagent run — children cannot spawn children (depth-1 only)";
 
 fn sanitize(s: &str) -> String {
     s.chars()
@@ -122,9 +121,6 @@ fn job_record(rid: &str) -> Option<Value> {
 /// `prompt` (or `task`) is required; `tasks: [...]` fans out 1–8 in one
 /// admission (prime's batch spawn), each item taking name/model/etc.
 fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
-    if std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_some() {
-        return Err(DEPTH_MSG.into());
-    }
     let batch = args["tasks"].as_array();
     if batch.is_none() && args["prompt"].as_str().or(args["task"].as_str()).is_none() {
         return Err("subagent_spawn requires prompt".into());
@@ -141,7 +137,7 @@ fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
             run["name"] = json!(name);
         }
     }
-    for t in ["tools", "approve", "cwd"] {
+    for t in ["tools", "approve", "cwd", "host"] {
         if let Some(v) = args[t].as_str().filter(|s| !s.is_empty()) {
             run[t] = json!(v);
         }
@@ -153,7 +149,13 @@ fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
         run["isolation"] = json!(i);
     }
     if let Some(m) = args["model"].as_str().filter(|s| !s.is_empty()) {
-        run["model"] = json!(crate::resolve_model(m).map_err(|e| e.to_string())?);
+        let host = batch
+            .into_iter()
+            .flatten()
+            .filter_map(|task| task["host"].as_str())
+            .find(|host| *host != "local")
+            .or(args["host"].as_str());
+        run["model"] = json!(crate::model_for(m, host).map_err(|e| e.to_string())?);
     }
     if let Some(e) = args["effort"].as_str().filter(|s| !s.is_empty()) {
         run["effort"] = json!(crate::check_effort(e).map_err(|e| e.to_string())?);
@@ -178,7 +180,7 @@ fn subagent_spawn(params: &Value, args: &Value) -> Result<String, String> {
         .map(|(i, r)| {
             let mut handle = json!({"id": r, "name": names.get(i).cloned().unwrap_or(Value::Null)});
             if let Some(job) = job_record(r.as_str().unwrap_or_default()) {
-                for key in ["model", "effort"] {
+                for key in ["model", "effort", "host", "place"] {
                     if let Some(v) = job[key].as_str().filter(|s| !s.is_empty()) {
                         handle[key] = json!(v);
                     }
@@ -213,7 +215,7 @@ fn snapshot(e: &Entry, preview_lines: usize) -> Value {
     };
     let preview = backend(
         "view",
-        json!({"run_id": e.target, "lines": preview_lines}),
+        json!({"run_id": e.target, "lines": preview_lines, "fetch": false}),
         None,
         None,
     )
@@ -290,9 +292,29 @@ fn subagent_message(params: &Value, args: &Value) -> Result<String, String> {
     let message = args["message"]
         .as_str()
         .ok_or("subagent_message requires message")?;
+    let files = match &args["attachments"] {
+        Value::Null => Vec::new(),
+        Value::Array(files) => files
+            .iter()
+            .map(|f| f.as_str().map(PathBuf::from))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("attachments must be a list of file paths")?,
+        Value::String(file) => vec![PathBuf::from(file)],
+        _ => return Err("attachments must be a list of file paths".into()),
+    };
+    let cwd = params
+        .pointer("/session/cwd")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let files = rooted(cwd, files).map_err(|e| e.to_string())?;
     let sid = session_id(params);
-    let v = chat(&menu_target(name), vec![message.to_string()], Some(&sid))
-        .map_err(|e| e.to_string())?;
+    let v = chat(
+        &menu_target(name),
+        vec![message.to_string()],
+        &files,
+        Some(&sid),
+    )
+    .map_err(|e| e.to_string())?;
     Ok(v["content"]
         .as_str()
         .map(str::to_string)
@@ -410,15 +432,16 @@ pub fn manifest_tools() -> Value {
         {"name": "subagent_spawn", "direct": true,
          "label": "Subagent",
          "preview": "{name} · fan out {tasks|count} · {model|model} · {effort} · ctx {context}\n{prompt|full}{tasks.prompt|full}",
-         "description": "Admit a supervised subagent child (same supervisor as `gray subagents run`). Returns a handle immediately — never the child's answer; the child's report arrives as your next message on its own, so end your turn instead of polling. To give an idle named child more work, use subagent_message with its name instead of spawning again. Depth-1 only; cap: max_running setting (default 128) concurrent. `tasks` fans out 1–8 children in one admission.",
+         "description": "Admit a supervised subagent child (same supervisor as `gray subagents run`). Returns a handle immediately — never the child's answer; the child's report arrives as your next message on its own, so end your turn instead of polling. To give an idle named child more work, use subagent_message with its name instead of spawning again. A subagent can start its own, up to three levels deep; its run stays open until they finish. Cap: max_running setting (default 128) concurrent. `tasks` fans out 1–8 children in one admission.",
          "parameters": {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "the child's task prompt"},
-            "tasks": {"description": "batch spawn: 1–8 items, each {prompt|task, name?, model?, effort?, context?, cwd?, isolation?}"},
+            "tasks": {"description": "batch spawn: 1–8 items, each {prompt|task, name?, model?, effort?, context?, cwd?, host?, isolation?}"},
             "name": {"type": "string"}, "model": {"type": "string", "description": "model override; omit to inherit the session's model. Leading 'provider/' routes to a connected provider (so gateway ids keep their gateway prefix, e.g. openai/gpt-6.2-sol); bare ids use the session's provider"},
             "effort": {"type": "string"},
             "context": {"type": "string", "description": "context ceiling passed as GRAY_COMPACT_AT: '90k', '300k', '1m', or 'auto'; above 200k a Claude model auto-uses its [1m] route — Haiku bills 5x past 100k"},
             "tools": {"type": "string"}, "approve": {"type": "string"},
             "cwd": {"type": "string", "description": "repo path for the child: its working directory, and the repo a worktree is cut from. Defaults to this session's cwd; required when isolation is set and that cwd is not a git repo"},
+            "host": {"type": "string", "description": "run the whole child on another computer over ssh: a name from `gray subagents places`, an ssh alias or user@host. It uses the Gray, sign-ins and models there; cwd is then a folder there (default: its home), and isolation and attachments do not apply. Omit for the user's default place, which is this computer unless they set one; with another default, a cwd that exists here or isolation keeps the run here. 'local' is always this computer"},
             "isolation": {"type": "string", "description": "'worktree' gives the child its own git worktree of cwd (or of this session's cwd). Needs a git repo — a spawn from a non-repo path fails before it starts"}}}},
         {"name": "subagent_check",
          "label": "Checked agents",
@@ -430,9 +453,10 @@ pub fn manifest_tools() -> Value {
         {"name": "subagent_message", "direct": true,
          "label": "Messaged",
          "preview": "{name}\n{message|full}",
-         "description": "Message a child: steers a running run, resumes a finished one's session (agent_message analogue). Prefer this over a new spawn when an idle named child already holds the context.",
+         "description": "Message a child: steers a running run, resumes a finished one's session (agent_message analogue). Prefer this over a new spawn when an idle named child already holds the context. Inside a subagent, name any teammate working for the same chat, or 'parent' for whoever started you.",
          "parameters": {"type": "object", "properties": {
-            "name": {"type": "string"}, "message": {"type": "string"}},
+            "name": {"type": "string"}, "message": {"type": "string"},
+            "attachments": {"type": "array", "items": {"type": "string"}, "description": "paths of images or files to send along (max 8)"}},
          "required": ["name", "message"]}},
         {"name": "subagent_stop", "direct": true,
          "label": "Stopped",
