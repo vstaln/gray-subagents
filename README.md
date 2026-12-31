@@ -302,7 +302,8 @@ subagent API (MIT-licensed; no prime-agent code is copied):
 
 - `subagent_spawn {prompt, name?, model?, effort?, host?, isolation?}` — admit a
   child, return a handle immediately, never the answer. `tasks: [...]` fans
-  out 1–8 in one admission. Depth-1 is enforced by the supervisor itself;
+  out 1–8 in one admission. A child can start its own
+  children, up to three levels deep and 24 live runs per chat;
   no per-session spawn budget — `max_running` caps concurrency (default 128).
 - `subagent_check {targets?, wait_ms?}` — typed snapshots (name, status,
   settled, activity, transcript-tail preview) without steering.
