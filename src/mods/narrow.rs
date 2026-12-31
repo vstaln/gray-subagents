@@ -295,12 +295,13 @@ fn spawn_child(
     cmd.arg("-p")
         .arg("-")
         .arg("--json")
-        .arg("--max-requests")
-        .arg(std::env::var("GRAY_SUBAGENTS_MAX_REQUESTS").unwrap_or_else(|_| "256".into()))
         .current_dir(cwd)
         .stdin(std::process::Stdio::from(prompt_in))
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err));
+    if let Some(limit) = std::env::var_os("GRAY_SUBAGENTS_MAX_REQUESTS").filter(|l| !l.is_empty()) {
+        cmd.arg("--max-requests").arg(limit);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }

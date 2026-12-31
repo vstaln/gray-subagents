@@ -3507,9 +3507,8 @@ def run_phase(rid, prompt, resume_sid, job):
         + (["--provider", job["provider_arg"]] if job.get("provider_arg") else []) \
         + (["--model", job["model"]] if job.get("provider_arg") and job.get("model") else []) \
         + ["-p", prompt, "--json"]
-    # Long-running delegated work outlives the default print-mode request
-    # meter; GRAY_SUBAGENTS_MAX_REQUESTS (default 256) widens it for children.
-    argv += ["--max-requests", os.environ.get("GRAY_SUBAGENTS_MAX_REQUESTS") or "256"]
+    if os.environ.get("GRAY_SUBAGENTS_MAX_REQUESTS"):
+        argv += ["--max-requests", os.environ["GRAY_SUBAGENTS_MAX_REQUESTS"]]
     if host:
         argv, env = host_argv(job, argv, env), None
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
