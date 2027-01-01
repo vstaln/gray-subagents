@@ -293,6 +293,18 @@ was not changed for this feature. Do not claim a clean workspace-wide result.
 The tree layout and grouping logic are adapted under MIT from
 @gotgenes/pi-subagents — see THIRD_PARTY_NOTICES.md and LICENSE.
 
+## Folded in: a second opinion
+
+The former `advisor` plugin is a part of this one, off unless you turn it on
+with `gray plugin enable subagents/advisor`. `/advise <question>` sends the
+question and the last few messages of the chat to another model, then hands its
+answer to the one you are working with. Choose the model with `/advise model
+<provider/model-id>` or `GRAY_ADVISOR_MODEL`; it is kept in
+`~/.gray/advisor/config.json`, where it was before. The idea comes from
+pi-advisor-flow.
+
+Anyone who had `advisor` keeps it: updating moves them here with that part on.
+
 ## Folded in: subagent tools
 
 The `subagent_*` tools (`src/mods/agents.rs`) give the model a programmatic surface

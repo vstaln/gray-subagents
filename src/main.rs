@@ -5,6 +5,9 @@ use gray_subagents::widget::{
 };
 use serde_json::{Value, json};
 
+#[allow(dead_code)]
+#[path = "mods/advisor.rs"]
+mod advisor;
 #[path = "mods/agents.rs"]
 mod agents;
 mod model_catalog;
@@ -13,6 +16,7 @@ mod narrow;
 #[path = "mods/narrow_lib.rs"]
 pub mod narrow_lib;
 mod panel;
+mod parts;
 mod runs;
 use std::{
     io::{self, BufRead, Write},
@@ -464,7 +468,19 @@ pub(crate) fn backend(
     );
     Ok(serde_json::from_slice(&out.stdout)?)
 }
-fn manifest() -> Value {
+/// Parts of this plugin that can be switched on and off. Subagents themselves
+/// are not one: the plugin is that.
+const PARTS: &[parts::Part] = &[parts::Part {
+    name: "advisor",
+    default: false,
+    description: "/advise: ask a second model what it thinks before you go on",
+}];
+
+fn parts() -> parts::Parts {
+    parts::Parts::load("subagents", PARTS)
+}
+
+fn manifest(parts: &parts::Parts) -> Value {
     let mut m = json!({"name":"subagents","version":env!("CARGO_PKG_VERSION"),"protocol":"1.1","widget":true,"tools":[],"capabilities":["widget.override","host.say"],"completion":[{"arg":"run","description":"start a named subagent run"},{"arg":"status","description":"list this session's runs, or show one"},{"arg":"view","description":"transcript tail of a run"},{"arg":"steer","description":"message a run; resumes a finished one"},{"arg":"set","description":"change a run's model or effort"},{"arg":"stop","description":"cancel a run, or all of this session's"},{"arg":"places","description":"computers runs can be sent to"},{"arg":"settings","description":"default model, effort, context, concurrency"}],"commands":["/subagents"],"command_descriptions":{"/subagents":"launch and manage subagents"},"hooks":["prompt/context","tool/before"],"subcommands":["subagents"],"turn_local":{"/subagents":["","status","view"]}});
     // Folded-in surfaces ride this manifest too: gray-narrow's tools
     // (narrow_delegate) plus the subagent_* model-facing tools.
@@ -480,6 +496,14 @@ fn manifest() -> Value {
             .unwrap_or_default(),
     );
     m["tools"] = json!(tools);
+    m["parts"] = parts.manifest(PARTS);
+    if parts.on("advisor") {
+        let part = advisor::manifest();
+        if let Some(commands) = m["commands"].as_array_mut() {
+            commands.push(json!("/advise"));
+        }
+        m["command_descriptions"]["/advise"] = part["command_descriptions"]["/advise"].clone();
+    }
     m
 }
 fn widget(demo: bool, offset: usize) -> Result<Value> {
@@ -1959,7 +1983,7 @@ fn execute(action: Action, session: Option<&Value>) -> Result<Value> {
             }
         }
         Action::Widget { demo, offset } => widget(demo, offset),
-        Action::Manifest => Ok(manifest()),
+        Action::Manifest => Ok(manifest(&parts())),
     }
 }
 fn present(v: &Value) -> String {
@@ -2008,6 +2032,7 @@ fn adopt_continued_runs(sid: &str) -> bool {
 }
 
 fn sidecar() -> Result<()> {
+    let parts = parts();
     let mut adoption_checked: Option<String> = None;
     for line in io::stdin().lock().lines() {
         let Ok(req) = serde_json::from_str::<Value>(&line?) else {
@@ -2046,8 +2071,28 @@ fn sidecar() -> Result<()> {
             }
             continue;
         }
+        // Asking a second model takes up to 24 seconds, so it waits on a thread
+        // of its own and the chat's subagents keep answering.
+        if parts.on("advisor")
+            && req["method"] == "command/run"
+            && req["params"]["name"] == "/advise"
+        {
+            std::thread::spawn(move || {
+                let argv: Vec<String> = req["params"]["argv"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                let sid = req["params"]["session"]["id"].as_str().unwrap_or("");
+                let result = advisor::advise_command(&argv, sid);
+                println!("{}", json!({"id": req["id"], "result": result}));
+                let _ = io::stdout().flush();
+            });
+            continue;
+        }
         let result = match req["method"].as_str() {
-            Some("plugin/manifest") => Ok(manifest()),
+            Some("plugin/manifest") => Ok(manifest(&parts)),
             Some("prompt/context") => {
                 if std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_some() {
                     let text = std::env::var_os("GRAY_SUBAGENTS_RUN")
@@ -2212,6 +2257,18 @@ fn main() -> Result<()> {
     if argv.len() > 1 && argv[1] == "sidecar" {
         return sidecar();
     }
+    // `gray advisor advise …` reaches a merged plugin with the part's name in
+    // front.
+    if argv.len() > 1 && argv[1] == "advisor" && parts().on("advisor") {
+        let args = match argv[2..].split_first() {
+            Some((verb, rest)) if verb == "advise" => rest.to_vec(),
+            _ => argv[2..].to_vec(),
+        };
+        let v = advisor::advise_command(&args, "");
+        let text = v["text"].as_str().or(v["prompt"].as_str());
+        println!("{}", text.unwrap_or_default());
+        return Ok(());
+    }
     if argv.len() > 1 && argv[1] == "panel" {
         return panel::run();
     }
@@ -2267,7 +2324,7 @@ mod manifest_tests {
     /// wire name when none is set, so every folded-in tool must declare one.
     #[test]
     fn every_folded_tool_has_a_clean_label() {
-        let m = manifest();
+        let m = manifest(&parts::Parts::with(&[]));
         let tools = m["tools"].as_array().expect("manifest tools");
         assert!(!tools.is_empty());
         for t in tools {
@@ -2285,7 +2342,7 @@ mod manifest_tests {
     /// a call arg, so every head path must be a declared parameter of the tool.
     #[test]
     fn every_folded_tool_preview_references_declared_params() {
-        let m = manifest();
+        let m = manifest(&parts::Parts::with(&[]));
         for t in m["tools"].as_array().expect("manifest tools") {
             let name = t["name"].as_str().unwrap_or("?");
             let Some(preview) = t["preview"].as_str() else {
@@ -2314,5 +2371,17 @@ mod manifest_tests {
                 rest = &rest[open + 1 + rel + 1..];
             }
         }
+    }
+
+    #[test]
+    fn the_second_opinion_is_offered_only_while_its_part_is_on() {
+        let off = manifest(&parts::Parts::with(&[]));
+        assert_eq!(off["commands"], json!(["/subagents"]));
+        assert_eq!(off["parts"][0]["name"], "advisor");
+        assert_eq!(off["parts"][0]["default"], false);
+        let on = manifest(&parts::Parts::with(&["advisor"]));
+        assert_eq!(on["commands"], json!(["/subagents", "/advise"]));
+        assert!(on["command_descriptions"]["/advise"].is_string());
+        assert_eq!(on["tools"], off["tools"]);
     }
 }
