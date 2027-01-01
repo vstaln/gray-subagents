@@ -19,6 +19,8 @@ pub const PLUGIN_NAME: &str = "advisor";
 pub const PROTOCOL: &str = "1.1";
 /// command/run answers under the host's 30s outer TTL.
 pub const ADVISOR_TIMEOUT: Duration = Duration::from_secs(24);
+/// In a shell nothing else waits, so a model that thinks gets the time.
+pub const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
 const DIGEST_MESSAGES: usize = 8;
 const DIGEST_CHARS: usize = 160;
 
@@ -151,9 +153,8 @@ pub fn advisor_prompt(question: &str, digest: &str) -> String {
 }
 
 /// Run `gray -p --bare --model <m> <prompt>`; returns the advisor's text.
-/// Kills the child after [`ADVISOR_TIMEOUT`] so `command/run` stays under
-/// the host's outer TTL.
-pub fn ask_advisor(cfg: &Config, prompt: &str) -> Result<String, String> {
+/// Kills the child after `wait`.
+pub fn ask_advisor(cfg: &Config, prompt: &str, wait: Duration) -> Result<String, String> {
     if cfg.model.trim().is_empty() {
         return Err(
             "no advisor model configured — `/advise model <provider/model-id>` \
@@ -176,7 +177,7 @@ pub fn ask_advisor(cfg: &Config, prompt: &str) -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", cfg.bin))?;
-    let deadline = Instant::now() + ADVISOR_TIMEOUT;
+    let deadline = Instant::now() + wait;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
@@ -198,10 +199,7 @@ pub fn ask_advisor(cfg: &Config, prompt: &str) -> Result<String, String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "advisor timed out after {}s",
-                    ADVISOR_TIMEOUT.as_secs()
-                ));
+                return Err(format!("advisor timed out after {}s", wait.as_secs()));
             }
             Err(e) => return Err(format!("advisor wait failed: {e}")),
         }
@@ -209,7 +207,7 @@ pub fn ask_advisor(cfg: &Config, prompt: &str) -> Result<String, String> {
 }
 
 /// `command/run` handler for `/advise`.
-pub fn advise_command(argv: &[String], session_id: &str) -> Value {
+pub fn advise_command(argv: &[String], session_id: &str, wait: Duration) -> Value {
     match argv.first().map(|s| s.as_str()) {
         Some("model") => {
             let model = argv.get(1).cloned().unwrap_or_default();
@@ -239,13 +237,19 @@ pub fn advise_command(argv: &[String], session_id: &str) -> Value {
             let question = argv.join(" ");
             let cfg = load_config();
             let digest = session_digest(session_id);
-            match ask_advisor(&cfg, &advisor_prompt(&question, &digest)) {
+            match ask_advisor(&cfg, &advisor_prompt(&question, &digest), wait) {
                 // `{prompt}` continues the executor with both the question
                 // and the advisor's take — the pi-advisor-flow handoff.
                 Ok(take) => json!({"prompt": format!(
                     "Advisor ({}) take:\n{take}\n\nQuestion: {question}\n\nWeigh the advisor's take and proceed.",
                     cfg.model
                 )}),
+                Err(e) if wait == ADVISOR_TIMEOUT && e.contains("timed out") => {
+                    json!({"text": format!(
+                        "advise failed: {e}. A chat command can't wait longer. \
+                         In a terminal it waits up to 5 minutes: gray advisor advise \"<question>\""
+                    )})
+                }
                 Err(e) => json!({"text": format!("advise failed: {e}")}),
             }
         }
@@ -305,6 +309,7 @@ mod tests {
                 bin: "gray".into(),
             },
             "q",
+            ADVISOR_TIMEOUT,
         )
         .unwrap_err();
         assert!(e.contains("no advisor model"));

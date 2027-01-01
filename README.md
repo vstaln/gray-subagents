@@ -300,8 +300,9 @@ with `gray plugin enable subagents/advisor`. `/advise <question>` sends the
 question and the last few messages of the chat to another model, then hands its
 answer to the one you are working with. Choose the model with `/advise model
 <provider/model-id>` or `GRAY_ADVISOR_MODEL`; it is kept in
-`~/.gray/advisor/config.json`, where it was before. The idea comes from
-pi-advisor-flow.
+`~/.gray/advisor/config.json`, where it was before. A chat command has
+24 seconds to answer. `gray advisor advise "<question>"` in a terminal waits up
+to 5 minutes, for a model that thinks. The idea comes from pi-advisor-flow.
 
 Anyone who had `advisor` keeps it: updating moves them here with that part on.
 

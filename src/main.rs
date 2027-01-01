@@ -2085,7 +2085,7 @@ fn sidecar() -> Result<()> {
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect();
                 let sid = req["params"]["session"]["id"].as_str().unwrap_or("");
-                let result = advisor::advise_command(&argv, sid);
+                let result = advisor::advise_command(&argv, sid, advisor::ADVISOR_TIMEOUT);
                 println!("{}", json!({"id": req["id"], "result": result}));
                 let _ = io::stdout().flush();
             });
@@ -2264,7 +2264,7 @@ fn main() -> Result<()> {
             Some((verb, rest)) if verb == "advise" => rest.to_vec(),
             _ => argv[2..].to_vec(),
         };
-        let v = advisor::advise_command(&args, "");
+        let v = advisor::advise_command(&args, "", advisor::SHELL_TIMEOUT);
         let text = v["text"].as_str().or(v["prompt"].as_str());
         println!("{}", text.unwrap_or_default());
         return Ok(());
