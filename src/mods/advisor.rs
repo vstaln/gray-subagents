@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn status_shape() {
-        let v = advise_command(&["status".to_string()], "");
+        let v = advise_command(&["status".to_string()], "", ADVISOR_TIMEOUT);
         assert!(v["text"].as_str().unwrap().contains("usage:"));
     }
 }
